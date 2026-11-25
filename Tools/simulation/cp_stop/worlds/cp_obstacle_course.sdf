@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version="1.9">
+  <!--
+    Collision-stop test course (Gazebo ENU: x = East, y = North, metres).
+    Spawn / takeoff at the origin. Nothing within 15 m of the origin, so ground hits during
+    takeoff are not mixed with obstacle stops. All obstacles are 20 m tall (flights at 5 m and 10 m)
+    except low_block. Lanes are 30 m apart: more than CP_RANGE (10 m), so lanes do not see each other.
+
+    Lane A  y = 0,  +X : single_block x=25 | wide_wall x=60 (10 m wide) | column x=95 | gate x=130 | U x=165-172
+    Lane B  y = 30, +X : low_block x=25 (3 m tall) | side_wall x=50..70, inner face at y=31.5
+    Lane C  diagonal   : from (40,-20) heading north-east (45 deg) into wide_wall
+    Missions: Tools/simulation/cp_stop/scenarios/run_scenario.py
+    Based on vfh_obstacle_course.sdf (obstacle heights raised, layout reworked for stop-only tests).
+  -->
+  <world name="cp_obstacle_course">
+    <physics type="ode">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+    </physics>
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <atmosphere type="adiabatic"/>
+    <spherical_coordinates>
+      <surface_model>EARTH_WGS84</surface_model>
+      <world_frame_orientation>ENU</world_frame_orientation>
+      <latitude_deg>47.397971057728974</latitude_deg>
+      <longitude_deg>8.546163739800146</longitude_deg>
+      <elevation>0</elevation>
+    </spherical_coordinates>
+    <scene>
+      <grid>false</grid>
+      <ambient>0.4 0.4 0.4 1</ambient>
+      <background>0.7 0.7 0.7 1</background>
+      <shadows>true</shadows>
+    </scene>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision"><geometry><plane><normal>0 0 1</normal><size>500 300</size></plane></geometry></collision>
+        <visual name="visual"><geometry><plane><normal>0 0 1</normal><size>500 300</size></plane></geometry>
+          <material><ambient>0.7 0.7 0.7 1</ambient><diffuse>0.7 0.7 0.7 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <light name="sunUTC" type="directional">
+      <pose>0 0 500 0 0 0</pose>
+      <cast_shadows>true</cast_shadows>
+      <intensity>1</intensity>
+      <direction>0.1 0.6 -0.8</direction>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <specular>0.25 0.25 0.25 1</specular>
+    </light>
+
+    <!-- ===== Lane A (y = 0, fly +X / east) ===== -->
+    <!-- A1 single block: straight approach (M1, M2, M7, M8) -->
+    <model name="single_block">
+      <static>true</static><pose>25 0 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>3 3 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>3 3 20</size></box></geometry>
+          <material><ambient>0.8 0.2 0.1 1</ambient><diffuse>0.8 0.2 0.1 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <!-- A2 wide wall across the path: speed sweep (M3) and 45 deg approach from lane C (M4) -->
+    <model name="wide_wall">
+      <static>true</static><pose>60 0 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>2 10 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>2 10 20</size></box></geometry>
+          <material><ambient>0.8 0.5 0.1 1</ambient><diffuse>0.8 0.5 0.1 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <!-- A3 single column -->
+    <model name="column">
+      <static>true</static><pose>95 0 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><cylinder><radius>1</radius><length>20</length></cylinder></geometry></collision>
+        <visual name="visual"><geometry><cylinder><radius>1</radius><length>20</length></cylinder></geometry>
+          <material><ambient>0.6 0.1 0.7 1</ambient><diffuse>0.6 0.1 0.7 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <!-- A4 narrow gate, 4 m clear between inner faces -->
+    <model name="gate_left">
+      <static>true</static><pose>130 -2.5 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>3 1 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>3 1 20</size></box></geometry>
+          <material><ambient>0.8 0.1 0.5 1</ambient><diffuse>0.8 0.1 0.5 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="gate_right">
+      <static>true</static><pose>130 2.5 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>3 1 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>3 1 20</size></box></geometry>
+          <material><ambient>0.8 0.1 0.5 1</ambient><diffuse>0.8 0.1 0.5 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <!-- A5 U-shaped dead end, open to -X -->
+    <model name="u_left">
+      <static>true</static><pose>168 -4 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>8 1 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>8 1 20</size></box></geometry>
+          <material><ambient>0.1 0.3 0.8 1</ambient><diffuse>0.1 0.3 0.8 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="u_right">
+      <static>true</static><pose>168 4 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>8 1 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>8 1 20</size></box></geometry>
+          <material><ambient>0.1 0.3 0.8 1</ambient><diffuse>0.1 0.3 0.8 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <model name="u_back">
+      <static>true</static><pose>172 0 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>1 9 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>1 9 20</size></box></geometry>
+          <material><ambient>0.1 0.3 0.8 1</ambient><diffuse>0.1 0.3 0.8 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ===== Lane B (y = 30, fly +X) ===== -->
+    <!-- B1 low block, top at 3 m: flying at 5 m must NOT stop (M6) -->
+    <model name="low_block">
+      <static>true</static><pose>25 30 1.5 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>3 3 3</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>3 3 3</size></box></geometry>
+          <material><ambient>0.4 0.4 0.4 1</ambient><diffuse>0.4 0.4 0.4 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+    <!-- B2 side wall parallel to the path, inner face 1.5 m from the lane centre (y = 31.5): must NOT stop (M5) -->
+    <model name="side_wall">
+      <static>true</static><pose>60 31.75 10 0 0 0</pose>
+      <link name="link">
+        <collision name="collision"><geometry><box><size>20 0.5 20</size></box></geometry></collision>
+        <visual name="visual"><geometry><box><size>20 0.5 20</size></box></geometry>
+          <material><ambient>0.2 0.7 0.2 1</ambient><diffuse>0.2 0.7 0.2 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

@@ -258,10 +258,20 @@ void CollisionPrevention::_updateObstacleData()
 	_closest_dist = UINT16_MAX;
 	_closest_dist_dir.setZero();
 
+	const float cp_range_cm = math::constrain(_param_cp_range.get(), 3.f, 30.f) * 100.f;
+
 	for (int i = 0; i < BIN_COUNT; i++) {
 		// if the data is stale, reset the bin
 		if (getTime() - _data_timestamps[i] > RANGE_STREAM_TIMEOUT_US) {
 			_obstacle_map_body_frame.distances[i] = UINT16_MAX;
+		}
+
+		// CP_RANGE: a real return beyond the considered range is treated as free space
+		// (same encoding as "no return": distance >= the sensor max range of the bin).
+		if (_obstacle_map_body_frame.distances[i] != UINT16_MAX
+		    && _obstacle_map_body_frame.distances[i] > cp_range_cm
+		    && _obstacle_map_body_frame.distances[i] < _data_maxranges[i]) {
+			_obstacle_map_body_frame.distances[i] = _data_maxranges[i];
 		}
 
 		float angle = wrap_2pi(_vehicle_yaw + math::radians((float)i * BIN_SIZE +

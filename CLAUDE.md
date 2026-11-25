@@ -7,7 +7,17 @@ Ngôn ngữ làm việc: tiếng Việt (tên hàm, biến, comment code giữ t
 - UAV **chỉ dừng** khi gặp vật cản, ở **cả Manual và Auto**. Không né, không đổi hướng.
 - **Không dùng VFH.** Code VFH đã bị xóa khỏi nhánh `feature/cp-stop-only` (commit 7c02383). Bản gốc còn trên `feature/cp-lidar-optimization` nếu cần tra lại.
 - Nền: PX4 v1.17.0. Repo: `KoiN251/px4-collision-prevention-auto` (remote `koin` trong máy).
-- Tài liệu thiết kế chính: `docs/collision_prevention_safety_layer_report.md`.
+- Tài liệu:
+  - `docs/cp_report_tong_hop.md` (+ hình trong `docs/cp_report_media/`): **báo cáo tổng hợp mới nhất (19/11/2026)** — xử lý dữ liệu, Manual, Auto, khuyết điểm (D*, M*, A*) và đề xuất. Chuyển từ file .docx; đọc file này trước khi sửa code.
+  - `docs/collision_prevention_safety_layer_report.md`: tài liệu thiết kế stop-only cũ.
+  - `docs/cp_scope_profiles.md`: **scope CP theo cảm biến + máy bay** (công thức v_max, hồ sơ x500 đo được, ràng buộc nghiêng của LiDAR 2D, quy trình khi đổi cảm biến). Tính bằng `Tools/simulation/cp_stop/calibration/cp_scope_calc.py`. **Đổi cảm biến / khung → cập nhật file này.**
+- CP Auto (từ 20/11/2026) **chỉ chạy trong `AUTO_MISSION`** (Hold, RTL, Takeoff, Land không chạy). Trong Mission, item takeoff (type TAKEOFF) và đoạn hạ thẳng của land (type LAND) bị bỏ qua; đoạn bay ngang tới điểm land (navigator đổi thành WAYPOINT) vẫn được bảo vệ. "Go to location" của QGC chạy trong Hold nên **không** được bảo vệ.
+- Mục tiêu hiện tại: (1) refactor CP thành module tách rời dùng chung cho Manual và `FlightTaskAuto`, xử lý sensor tách riêng (mục 6); (2) viết báo cáo workflow Manual stop; (3) đọc source để hỗ trợ phát triển tiếp.
+
+### Môi trường
+
+- Ubuntu 24, Claude Code (VS Code / Claude Desktop). Source: `~/PX4-Autopilot`, lib CP: `src/lib/collision_prevention`.
+- Phần cứng: Pixhawk 6X. Build firmware bằng target `px4_fmu-v6x_cpstop` (bản gọn, xem "Trạng thái kiểm chứng"); `px4_fmu-v6x_default` gần đầy flash.
 
 ## 2. Nhánh
 
@@ -52,11 +62,22 @@ safe_velocity = computeMaxSpeedFromDistance(jerk, brake_accel_xy, stopping_dista
 
 Manual vẫn là CP gốc của upstream (chỉnh gia tốc setpoint từ stick).
 
+### Luồng Manual stop (mô tả của người dùng, review code 18/11/2026; chi tiết ở mục 5 của báo cáo tổng hợp)
+
+Đọc accel setpoint từ stick. Nếu CP active thì đọc các bin (bin có giá trị = có vật cản):
+
+1. **Xoay setpoint sang body frame** để khớp với các bin.
+2. **Guide** (`CP_GUIDE_ANG`): khi user muốn trượt qua vật cản (vd. lệch 30°), xét 13 bin; cost mỗi bin = trung bình 3 bin kề, dựa trên độ lệch so với hướng mong muốn, khoảng cách trung bình và khoảng cách của chính bin. Chỉ đổi bin nếu cost tốt hơn. Sau đó tách setpoint thành thành phần hướng về vật cản và thành phần ngang, scale từng phần ra hướng cuối. (Đây là guide gốc của upstream, **không phải VFH**.)
+3. **Stopping accel**: tính accel dừng cho mọi bin, lấy max. Accel cuối = setpoint đã guide trừ stopping accel dọc theo hướng của nó.
+
+Xử lý sensor: mỗi khi có dữ liệu mới, đưa vào bin nếu thỏa điều kiện (`_enterData()`).
+Điểm yếu chính (theo báo cáo): khi thả stick chỉ còn drag của Position mode, CP không chủ động phanh.
+
 ## 4. Lỗi và rủi ro đã biết (chưa sửa)
 
 1. **Latch `_collision_braking_active` không xả** khi `safe_velocity.valid`. Chỉ xả trong nhánh `!valid` (sau 1 s) hoặc `activate()`. Hậu quả: gửi POSCTL nhầm khi xe chậm lại mà không có vật cản chặn.
-2. Nhánh **mất dữ liệu không reset latch**. Mission/Hold/RTL dùng chung `FlightTaskIndex::Auto` nên `activate()` không chạy khi chuyển qua nhau.
-3. `_collision_posctl_requested = true` ngay cả khi lệnh POSCTL bị từ chối.
+2. ~~Nhánh **mất dữ liệu không reset latch**.~~ **Đã sửa 20/11/2026**: reset toàn bộ latch/timer/yêu cầu Hold mỗi khi `nav_state` đổi (`_resetCollisionStop()`). Mission/Hold/RTL dùng chung `FlightTaskIndex::Auto` nên `activate()` không chạy khi chuyển qua nhau.
+3. ~~`_collision_posctl_requested = true` ngay cả khi lệnh POSCTL bị từ chối.~~ **Đã sửa 20/11/2026**: sau khi dừng / mất dữ liệu > 1 s, CP xin **Hold** (không cần RC) thay vì POSCTL, chờ `vehicle_command_ack`; bị từ chối hoặc không có ack thì gửi lại mỗi 1 s, tối đa 3 lần; thất bại thì báo critical và ép vận tốc 0 trong Mission. Đã thấy ACCEPTED trong SITL; **nhánh gửi lại / thất bại chưa được kiểm chứng trong SITL**.
 4. **Bin gần vuông góc** bị coi là nguy hiểm (chỉ bỏ khi `travel_projection ≤ ε`; chia cho cos nhỏ ra vận tốc rất thấp, bin sát bên hông làm `critical`). Dự kiến: chỉ xét nón ±45° quanh hướng bay, cộng hành lang ngang `CP_PATH_W` (~0,5–1,0 m).
 5. Bin **≤ `min_distance` bị bỏ qua** (`continue`), đáng lẽ phải coi là `critical`.
 6. Hướng bay lấy từ setpoint/waypoint, không phải hướng trôi thực tế.
@@ -65,6 +86,8 @@ Manual vẫn là CP gốc của upstream (chỉnh gia tốc setpoint từ stick)
 9. `vel_comp_accel = INFINITY` (CollisionPrevention.cpp ~dòng 279) nhân 0 ra NaN.
 10. Nhánh BODY_FRD trên nhánh sạch: vòng `j < 360/increment` không chặn 72 (đọc tràn nếu increment < 5), ghi kiểu "người sau thắng" thay vì lấy min. (Có thể đã được xử lý trong phần LiDAR tối ưu — cần kiểm tra.)
 11. **Tia nghiêng chạm sàn/trần** (phần bù nghiêng từ `cp-lidar-optimization`): phép chiếu ngang biến thành vật cản giả. Cần kiểm tra trong SITL (tăng tốc rồi phanh trên nền phẳng).
+13. **Báo "distance sensor data lost" giả khi vào lại Auto** (thấy trong SITL 20/11/2026, log `02_04_17.ulg`: cảnh báo 20 ms sau "Executing Mission", LiDAR thô không hề gián đoạn). Đổi mode tạo lại `FlightTaskAuto` → `CollisionPrevention` mới, map rỗng; `SubscriptionData` đã `copy()` bản tin cuối trong constructor nên `update()` trả false tới bản tin LiDAR kế tiếp (~33 ms) → 1–2 chu kỳ `!obstacleDataPresent()` → ép vận tốc 0 + cảnh báo. Không tới mức Hold (cần 1 s). `obstacle_distance_fused` cũng bị publish vài bản timestamp 0. Hướng sửa (để sau): khi CP mới khởi tạo, nạp ngay bản tin `obstacle_distance` hiện có nếu còn tươi, hoặc cho một khoảng ân hạn ngắn trước khi coi là mất dữ liệu.
+    - Cùng log, lúc 98,20 s UAV tự chuyển sang POSCTL: chưa rõ là dừng đúng trước vật cản hay do lỗi 1 (latch). Cần kiểm tra khoảng cách tới vật cản tại thời điểm đó.
 12. GZBridge: chưa bảo vệ `step ≤ 0`, NaN chưa xử lý, sai lệch tâm bin ~3° với scan 360° (chưa kiểm chứng).
 
 ## 5. Quy ước dữ liệu `obstacle_distance`
@@ -115,5 +138,33 @@ src/lib/collision_stop/
 
 ### Trạng thái kiểm chứng
 
-- Chưa build, chưa chạy test, chưa chạy SITL (mọi phân tích đến giờ là đọc code và so diff với v1.17.0).
+- 2026-11-20: `make px4_fmu-v6x_default` build sạch OK trên `feature/cp-stop-only` (exit 0, chỉ 1 warning Kconfig `ARCH_CHIP_UNSET` có sẵn từ upstream). **FLASH đã dùng 99,88 % (1963784 / 1966080 B, còn ~2,2 KB)** → thêm code (vd. `collision_stop`) cho 6X có thể tràn flash, cần bỏ bớt module trong `boards/px4/fmu-v6x/default.px4board`.
+  - Đã thêm biến thể `boards/px4/fmu-v6x/cpstop.px4board` (bỏ FW/VTOL/airspeed, camera, MSP OSD, landing target). `make px4_fmu-v6x_cpstop` build OK, **FLASH 91,82 % (1805244 B, còn ~157 KB)**. Dùng target này cho 6X.
+  - Trong sandbox của Claude Code, CMake không ghi được `.vscode/launch.json` → phải chạy build ngoài sandbox.
+- 2026-11-20: thêm mô phỏng LiDAR 360° trong `Tools/simulation/cp_stop/` (model `lidar_2d_360`, `x500_lidar_2d_360`, world `cp_obstacle_course` = `vfh_obstacle_course` cũ, giữ nguyên hình học). Model mặc định `x500_lidar_2d` chỉ quét 270° (±135°), mù 90° phía sau.
+  - File nằm ngoài submodule; `Tools/simulation/cp_stop/install.sh` tạo symlink vào `Tools/simulation/gz/{models,worlds}` (chạy lại sau mỗi lần update submodule, rồi reconfigure cmake).
+  - Hook upstream: airframe mới `4250_gz_x500_lidar_2d_360` + 1 dòng trong `ROMFS/.../airframes/CMakeLists.txt`.
+  - Đã chạy headless `PX4_GZ_MODEL_POSE="13,0,0.2,0,0,0" HEADLESS=1 make px4_sitl gz_x500_lidar_2d_360_cp_obstacle_course` (ngoài sandbox): `obstacle_distance` đủ 72 bin, không bin unknown, `angle_offset = -180`; bin sau thấy khối ở 1,61 m, bin trước thấy tường ở 18,37 m — khớp hình học.
+- 2026-11-20: **debug theo pha**.
+  - Topic mới `collision_stop_status` (`msg/CollisionStopStatus.msg`): FlightTaskAuto publish mỗi chu kỳ (~50 Hz) trạng thái P3 (state, lý do inactive, kết quả `calculateSafeVelocity`, giới hạn đưa cho smoother, 3 latch, số lần xin POSCTL/Hold). Logger ghi mọi mẫu. Hook: 1 dòng `msg/CMakeLists.txt`, 1 dòng `logged_topics.cpp`, FlightTaskAuto chỉ **thêm** dòng (không đổi điều khiển).
+  - Tool HTML: `python3 Tools/simulation/cp_stop/report/cp_flight_report.py --latest 1 --out-dir Tools/simulation/cp_stop/report/out` (hoặc truyền file `.ulg`; `--spawn x,y` nếu dùng `PX4_GZ_MODEL_POSE`; `--world` nếu không phải `cp_obstacle_course`). Một file HTML tự chứa, không cần mạng: bảng sự kiện bấm được, 3D world + quỹ đạo + điểm LiDAR, panel P1–P5.
+  - `make tests TESTFILTER=CollisionPrevention`: 31/31 pass; `unit-ObstacleMath` 7/7 pass.
+  - SITL Auto bay thẳng vào `single_block` (CP_DIST 2, cruise 4 m/s, pymavlink): dừng cách khối ~2,0–2,7 m. **Xác nhận lỗi A5**: CP xin POSCTL → `TEMPORARILY_REJECTED` (không có RC), UAV đứng yên giữa mission. Mất LiDAR 3 s (`SIM_GZ_LIDAR_F`): bắt được gap, CP xin Hold (ACCEPTED), sau đó latch vẫn bật khi đang Hold (A6/A7).
+  - Điểm LiDAR "ma" không nằm trên vật cản nào (~11 % số điểm, 4–30 m) xuất hiện khi UAV nghiêng (tilt trung vị 3,9° so với 0,2° toàn chuyến) → nhiều khả năng tia chạm đất (D6). Chưa đủ gần để gây dừng ở 2,5 m, cần kiểm tra khi bay thấp / phanh mạnh.
+- 2026-11-20 (sau sửa lỗi 2, 3): build OK, 31/31 test pass. SITL: bay vào khối → Hold ACCEPTED ngay lần 1 (không RC); quay lại Mission → CP phanh lại và xin Hold lần nữa (latch đã được reset); mất LiDAR 3 s → NO_DATA → Hold ACCEPTED sau 1 s. Báo cáo: `Tools/simulation/cp_stop/report/out/`.
+- 2026-11-20: tham số mới **`CP_RANGE`** (mặc định 10 m, 3–30 m): bin có số đo thật xa hơn CP_RANGE được coi là trống (Manual + Auto), lọc trong `_updateObstacleData()`; `obstacle_distance` vẫn giữ tầm 30 m. 33/33 test pass (thêm 2 test CP_RANGE). Với CP_DIST 2 m, `MPC_JERK_AUTO` 4: tốc độ còn dừng kịp ≈ 2,3 m/s (10 m, phanh 30°) — góc phanh lớn cho tốc độ an toàn **thấp hơn** vì `computeMaxSpeedFromDistance` trừ thời gian tăng gia tốc theo jerk (liên quan A8).
+- World `cp_obstacle_course.sdf` làm lại (bản cũ: `~/vfh_obstacle_course.sdf`): vật cản cao 20 m, 3 làn (A: y=0, B: y=30, C: chéo 45°), thêm `low_block` (3 m) và `side_wall` (cách làn 1,5 m), không có gì trong 15 m quanh gốc.
+- Kịch bản tự động: `Tools/simulation/cp_stop/scenarios/run_scenarios.sh [M1:5:2 ...]` (MISSION:ALT:SPEED, mặc định M1–M8) → mỗi mission một SITL mới, báo cáo `Tools/simulation/cp_stop/report/out/<ngày>/<mission>_alt<A>_v<S>.html`. Script tự đặt rồi trả lại CP_DIST/CP_RANGE/CP_AUTO_EN/MPC_XY_CRUISE.
+- Kết quả chạy M1–M8 (20/11/2026, CP_DIST 2, CP_RANGE 10, cruise 2 m/s trừ khi ghi khác), báo cáo trong `report/out/2026-11-20/`:
+  - M1 (5 m) / M2 (10 m) / M8: phanh từ ~8,8 m, dừng cách khối ~2,6 m, Hold ACCEPTED lần 1; M8 quay lại Mission → phanh và Hold lại (OK). Mất ~7,4 s để dừng từ 2 m/s (A8).
+  - M3 5 m/s: dừng được từ 5,09 m/s trong 3,8 s, cách tường 2,52 m, không critical (gia tốc thực tối đa 3,8 m/s²) — bảng tốc độ an toàn lý thuyết (2,3 m/s) là bảo thủ. **Nhưng** lúc bay ngang qua `single_block` cách ~8 m (không nằm trên đường bay) CP vẫn BRAKING, tốc độ 4,97 → 3,48 m/s (A3/A4: bin lệch hướng vẫn bị xét).
+  - M4 (chéo 45°): dừng cách tường ~2,5 m (OK).
+  - M5: **dừng sai** ở đầu `side_wall` (E=48), dù đường bay cách tường 1,5 m — xác nhận A3.
+  - M6: bay qua `low_block` (3 m) ở 5 m không phanh (OK); cú phanh ở E=41,6 do góc `side_wall` phía trước, đã rút điểm cuối M6 về E=38.
+  - M7: tắt LiDAR 3 s → NO_DATA → Hold sau ~2 s (OK).
+  - Điểm LiDAR "ma" ≤ 10 m: 0,5–6 % số điểm, không gây critical ở 5 m hay 10 m (D6 chưa thấy ảnh hưởng ở các kịch bản này).
+- Báo cáo HTML có thêm **pha bay** (chỉ trong báo cáo, không đổi firmware): GROUND (land detector báo đã đáp) / LOW (chưa đáp nhưng cao < 0,5 m so với điểm cất cánh) / AIR (≥ 0,5 m). Dải màu dưới mỗi đồ thị, sự kiện chuyển pha, thẻ "Lên ≥ 0,5 m / xuống", điểm LiDAR quét khi < 0,5 m tô xám và mặc định ẩn trong 3D. Giá trị ~6 m lúc 18,2–18,4 s ở M1 rơi đúng vào pha LOW (15,3–19,2 s): tia chạm đất khi UAV chúi ~3° lúc rời đất (LiDAR cao ~0,30 m).
+- Chưa chạy kịch bản Manual.
 - `feature/cp-stop-only` (7c02383): chỉ xóa code VFH, chưa build lại.
+- 2026-11-22/25: đo phanh x500 SITL (`Tools/simulation/cp_stop/calibration/run_calibration.sh ACC:SPEED[:JERK]`, CP tắt, Hold từ vận tốc ổn định). Trễ 0,08–0,35 s, a đỉnh ≤ 5,1 m/s², jerk 4→8 rút quãng dừng ~22 %, nghiêng +4°. **Scope chốt: R 10 m, CP_DIST 2 m, nghiêng ≤ 15° → v_scope 4 m/s.** Chi tiết: `docs/cp_scope_profiles.md`.
+- 2026-11-23: Gazebo được nâng lên 13.7.0 → phải `cmake .` + `ninja px4` lại trong `build/px4_sitl_default` (lỗi thiếu `libgz-transport13.so.13.6.0`).

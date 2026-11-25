@@ -1631,3 +1631,57 @@ TEST_F(CollisionPreventionTest, twoMeterObstacleUsesAutoStoppingDistance)
 	EXPECT_FALSE(manual_result.critical);
 	EXPECT_TRUE(auto_result.critical);
 }
+
+TEST_F(CollisionPreventionTest, obstacleBeyondCpRangeIsTreatedAsFree)
+{
+	TestTimingCollisionPrevention cp;
+	mocked_time = 1_s;
+
+	param_t dist_param = param_handle(px4::params::CP_DIST);
+	float dist = 2.f;
+	param_set(dist_param, &dist);
+	param_t range_param = param_handle(px4::params::CP_RANGE);
+	float range = 10.f;
+	param_set(range_param, &range);
+	cp.paramsChanged();
+
+	// GIVEN: a real return at 15 m from a 30 m sensor, CP_RANGE = 10 m
+	cp.test_setObstacleBin(0, 1500, 3000, mocked_time);
+
+	// THEN: the bin is stored as "no return" (= sensor max range) and causes no braking
+	EXPECT_EQ(cp.getObstacleMap().distances[0], 3000);
+	const auto far = cp.calculateSafeVelocity({1.f, 0.f}, {2.f, 0.f}, 4.f, 2.f);
+	EXPECT_FALSE(far.braking_required);
+	EXPECT_FALSE(far.critical);
+
+	// WHEN: the obstacle comes inside CP_RANGE it is kept and limits the speed
+	cp.test_setObstacleBin(0, 800, 3000, mocked_time);
+	EXPECT_EQ(cp.getObstacleMap().distances[0], 800);
+	const auto near = cp.calculateSafeVelocity({1.f, 0.f}, {2.f, 0.f}, 4.f, 2.f);
+	EXPECT_TRUE(near.valid);
+	EXPECT_LT(near.safe_velocity, far.safe_velocity);
+	EXPECT_FLOAT_EQ(near.obstacle_distance, 8.f);
+}
+
+TEST_F(CollisionPreventionTest, cpRangeParameterIsApplied)
+{
+	TestTimingCollisionPrevention cp;
+	mocked_time = 1_s;
+
+	param_t dist_param = param_handle(px4::params::CP_DIST);
+	float dist = 2.f;
+	param_set(dist_param, &dist);
+	param_t range_param = param_handle(px4::params::CP_RANGE);
+	float range = 20.f;
+	param_set(range_param, &range);
+	cp.paramsChanged();
+
+	// 15 m is inside a 20 m range and must be kept
+	cp.test_setObstacleBin(0, 1500, 3000, mocked_time);
+	EXPECT_EQ(cp.getObstacleMap().distances[0], 1500);
+
+	// restore the default for the following tests
+	range = 10.f;
+	param_set(range_param, &range);
+	cp.paramsChanged();
+}

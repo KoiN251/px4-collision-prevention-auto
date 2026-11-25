@@ -1,0 +1,13 @@
+#!/bin/sh
+#
+# @name Gazebo x500 lidar 2d 360
+#
+# @type Quadrotor
+#
+# x500 with a 360 deg 2D lidar for collision-stop testing.
+# Model lives in Tools/simulation/cp_stop (run Tools/simulation/cp_stop/install.sh once).
+#
+
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=x500_lidar_2d_360}
+
+. ${R}etc/init.d-posix/airframes/4001_gz_x500

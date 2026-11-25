@@ -52,6 +52,22 @@
 PARAM_DEFINE_FLOAT(CP_DIST, -1.0f);
 
 /**
+ * Maximum obstacle range considered by collision prevention
+ *
+ * Obstacle returns farther than this are treated as free space (Manual and Auto).
+ * The sensor data itself is not changed (obstacle_distance keeps the full sensor range).
+ * Together with CP_DIST and the braking limits this bounds the speed that can still
+ * stop in time: about 2.3 m/s for 10 m with CP_DIST = 2 m and CP_BRAKE_ANGLE = 30 deg.
+ *
+ * @min 3
+ * @max 30
+ * @unit m
+ * @decimal 1
+ * @group Multicopter Position Control
+ */
+PARAM_DEFINE_FLOAT(CP_RANGE, 10.0f);
+
+/**
  * Average delay of the range sensor message plus the tracking delay of the position controller in seconds
  *
  * Only used in Position mode.

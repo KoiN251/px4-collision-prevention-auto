@@ -56,6 +56,8 @@
 
 #include <lib/collision_prevention/CollisionPrevention.hpp>
 #include <uORB/topics/vehicle_command.h>
+#include <uORB/topics/collision_stop_status.h>
+#include <uORB/topics/vehicle_command_ack.h>
 #include <commander/px4_custom_mode.h>
 
 #include <systemlib/mavlink_log.h>
@@ -122,8 +124,10 @@ protected:
 	void _updateCollisionPreventionConstraints(bool &force_zero_velocity_setpoint);
 
 	bool _isCollisionStopConfirmed() const;
-	void _requestCollisionPosctl();
 	void _requestCollisionHold();
+	void _updateCollisionHoldRequest(bool &force_zero_velocity_setpoint); /**< send Hold, check ack, retry */
+	void _resetCollisionStop(); /**< clear all collision-stop latches and timers */
+	void _publishCollisionStopStatus(bool force_zero_velocity_setpoint); /**< collision-stop debug (P3), no effect on control */
 
 	void rcHelpModifyYaw(float &yaw_sp);
 
@@ -145,6 +149,10 @@ protected:
 	WaypointType _type{WaypointType::idle}; /**< Type of current target triplet. */
 
 	uORB::Publication<vehicle_command_s> _vehicle_command_pub{ORB_ID(vehicle_command)};
+	uORB::Publication<collision_stop_status_s> _collision_stop_status_pub{ORB_ID(collision_stop_status)};
+	collision_stop_status_s _collision_stop_status{}; /**< filled by _updateCollisionPreventionConstraints() */
+	uint16_t _collision_hold_request_count{0};
+	uORB::Subscription _vehicle_command_ack_sub{ORB_ID(vehicle_command_ack)};
 	orb_advert_t _mavlink_log_pub{nullptr};
 
 	uORB::SubscriptionData<home_position_s>			_sub_home_position{ORB_ID(home_position)};
@@ -171,8 +179,16 @@ protected:
 	bool _want_takeoff{false};
 
 	bool _collision_braking_active{false};
-	bool _collision_posctl_requested{false};
-	bool _collision_hold_requested{false};
+
+	// Hold request after a collision stop / data loss (values match collision_stop_status HOLD_*)
+	enum class CollisionHoldRequest : uint8_t { none = 0, pending = 1, accepted = 2, failed = 3 };
+	static constexpr uint8_t COLLISION_HOLD_MAX_ATTEMPTS{3};
+	CollisionHoldRequest _collision_hold_request{CollisionHoldRequest::none};
+	bool _collision_hold_wanted{false};          /**< set by the CP logic for this cycle */
+	uint8_t _collision_hold_request_attempts{0};
+	uint8_t _collision_hold_ack_result{UINT8_MAX}; /**< last DO_SET_MODE ack result, UINT8_MAX = none */
+	hrt_abstime _collision_hold_request_time{0};
+	uint8_t _collision_last_nav_state{UINT8_MAX};
 
 	hrt_abstime _collision_no_data_start{0};
 	hrt_abstime _collision_last_no_data_warning{0};

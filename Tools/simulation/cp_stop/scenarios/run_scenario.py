@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Fly one collision-stop test mission against a running SITL (pymavlink, UDP 14540).
+
+World: Tools/simulation/cp_stop/worlds/cp_obstacle_course.sdf (spawn at the origin).
+Coordinates below are Gazebo ENU metres (x = East, y = North) relative to the spawn.
+
+  M1  lane A, straight into single_block                 -> stop ~CP_DIST before it, Hold ACCEPTED
+  M2  = M1 (use --alt 10 to compare ground-hit influence)
+  M3  lane A, run-up 20 m then into wide_wall (speed sweep with --speed)
+  M4  lane C, 45 deg approach into wide_wall
+  M5  lane B, along side_wall at 1.5 m                    -> must NOT stop (known bug A3: it will)
+  M6  lane B, over low_block (3 m tall) at 5 m            -> must NOT stop
+  M7  = M1 with a 3 s LiDAR dropout (SIM_GZ_LIDAR_F) while cruising -> NO_DATA -> Hold
+  M8  = M1, then switch back to Mission 5 s after Hold     -> brake and Hold again
+
+The script sets CP_DIST, CP_AUTO_EN, CP_RANGE, MPC_XY_CRUISE for the test and restores the
+previous values at the end (SITL keeps parameters in parameters.bson).
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import time
+
+from pymavlink import mavutil
+
+MISSIONS = {
+    "M1": [(45, 0)],
+    "M2": [(45, 0)],
+    "M3": [(40, -15), (40, 0), (80, 0)],
+    "M4": [(40, -20), (70, 10)],
+    "M5": [(40, 30), (85, 30)],
+    "M6": [(0, 30), (38, 30)],  # ends > 10 m before side_wall (x = 50)
+    "M7": [(45, 0)],
+    "M8": [(45, 0)],
+}
+
+F32 = mavutil.mavlink.MAV_PARAM_TYPE_REAL32
+I32 = mavutil.mavlink.MAV_PARAM_TYPE_INT32
+PX4_MAIN_AUTO, PX4_SUB_LOITER, PX4_SUB_MISSION = 4, 3, 4
+
+
+class Vehicle:
+    def __init__(self, url: str):
+        self.m = mavutil.mavlink_connection(url)
+        self.m.wait_heartbeat(timeout=60)
+        self.mode = (0, 0)
+        self.pos = (0.0, 0.0, 0.0)
+        self.landed = None
+        self.armed = False
+        self.reached = -1
+        self.log = []
+
+    def send_gcs(self):
+        self.m.mav.heartbeat_send(mavutil.mavlink.MAV_TYPE_GCS, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0)
+        self.m.mav.manual_control_send(self.m.target_system, 0, 0, 500, 0, 0)  # centered sticks, no takeover
+
+    def pump(self, seconds: float):
+        end = time.time() + seconds
+        while time.time() < end:
+            self.send_gcs()
+            msg = self.m.recv_match(blocking=True, timeout=0.1)
+            while msg is not None:
+                self._handle(msg)
+                msg = self.m.recv_match(blocking=False)
+
+    def _handle(self, msg):
+        kind = msg.get_type()
+        if kind == "HEARTBEAT" and msg.get_srcSystem() == self.m.target_system and msg.autopilot == mavutil.mavlink.MAV_AUTOPILOT_PX4:
+            self.mode = ((msg.custom_mode >> 16) & 0xFF, (msg.custom_mode >> 24) & 0xFF)
+            self.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        elif kind == "LOCAL_POSITION_NED":
+            self.pos = (msg.y, msg.x, -msg.z)  # ENU
+        elif kind == "EXTENDED_SYS_STATE":
+            self.landed = msg.landed_state
+        elif kind == "MISSION_ITEM_REACHED":
+            self.reached = msg.seq
+        elif kind == "STATUSTEXT":
+            text = msg.text.strip()
+            self.log.append(text)
+            print(f"  PX4: {text}", flush=True)
+
+    def get_param(self, name: str):
+        for _ in range(5):
+            self.m.mav.param_request_read_send(self.m.target_system, self.m.target_component, name.encode(), -1)
+            msg = self.m.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
+            if msg and msg.param_id.rstrip("\x00") == name:
+                return msg.param_value
+        raise RuntimeError(f"cannot read {name}")
+
+    def set_param(self, name: str, value: float, kind: int):
+        self.m.mav.param_set_send(self.m.target_system, self.m.target_component, name.encode(), value, kind)
+        self.pump(0.3)
+
+    def command(self, cmd: int, *params: float):
+        p = list(params) + [0.0] * (7 - len(params))
+        self.m.mav.command_long_send(self.m.target_system, self.m.target_component, cmd, 0, *p)
+
+    def is_mode(self, main: int, sub: int) -> bool:
+        return self.mode == (main, sub)
+
+
+def upload_mission(v: Vehicle, home_lat: float, home_lon: float, waypoints_enu, alt: float):
+    def to_geo(e, n):
+        lat = home_lat + n / 111320.0
+        lon = home_lon + e / (111320.0 * math.cos(math.radians(home_lat)))
+        return int(lat * 1e7), int(lon * 1e7)
+
+    items = [(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, *to_geo(0, 0))]
+    items += [(mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, *to_geo(e, n)) for e, n in waypoints_enu]
+    v.m.mav.mission_count_send(v.m.target_system, v.m.target_component, len(items), 0)
+    sent = set()
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        v.send_gcs()
+        msg = v.m.recv_match(type=["MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"], blocking=True, timeout=1)
+        if msg is None:
+            continue
+        if msg.get_type() == "MISSION_ACK":
+            if msg.type != 0:
+                raise RuntimeError(f"mission rejected: {msg.type}")
+            return len(items)
+        cmd, lat, lon = items[msg.seq]
+        v.m.mav.mission_item_int_send(v.m.target_system, v.m.target_component, msg.seq,
+                                      mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, cmd, 0, 1,
+                                      0, 1.0, 0, float("nan"), lat, lon, alt, 0)
+        sent.add(msg.seq)
+    raise RuntimeError("mission upload timed out")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("mission", choices=sorted(MISSIONS))
+    parser.add_argument("--alt", type=float, default=5.0, help="flight altitude [m] (default 5)")
+    parser.add_argument("--speed", type=float, default=2.0, help="MPC_XY_CRUISE for the test [m/s] (default 2)")
+    parser.add_argument("--cp-dist", type=float, default=2.0)
+    parser.add_argument("--cp-range", type=float, default=10.0)
+    parser.add_argument("--timeout", type=float, default=90.0)
+    parser.add_argument("--url", default="udpin:0.0.0.0:14540")
+    args = parser.parse_args()
+
+    v = Vehicle(args.url)
+    print(f"[{args.mission}] connected, alt {args.alt} m, speed {args.speed} m/s", flush=True)
+
+    test_params = {"CP_DIST": (args.cp_dist, F32), "CP_RANGE": (args.cp_range, F32), "MPC_XY_CRUISE": (args.speed, F32),
+                   "CP_AUTO_EN": (1, I32), "SIM_GZ_LIDAR_F": (0, I32)}
+    saved = {name: (v.get_param(name), kind) for name, (_, kind) in test_params.items()}
+    for name, (value, kind) in test_params.items():
+        v.set_param(name, value, kind)
+
+    try:
+        home = None
+        deadline = time.time() + 60
+        while home is None and time.time() < deadline:
+            v.command(mavutil.mavlink.MAV_CMD_REQUEST_MESSAGE, 242)
+            v.send_gcs()
+            home = v.m.recv_match(type="HOME_POSITION", blocking=True, timeout=1)
+        if home is None:
+            raise RuntimeError("no home position")
+        count = upload_mission(v, home.latitude / 1e7, home.longitude / 1e7, MISSIONS[args.mission], args.alt)
+
+        for _ in range(15):
+            v.command(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+            v.pump(2.0)
+            if v.armed:
+                break
+        if not v.armed:
+            raise RuntimeError("arming failed: " + " | ".join(v.log[-3:]))
+        v.command(mavutil.mavlink.MAV_CMD_MISSION_START, 0, 0)
+        print(f"[{args.mission}] mission started ({count} items)", flush=True)
+
+        start = time.time()
+        hold_seen_at = None
+        resumed = False
+        lidar_off_at = None
+        last_print = 0.0
+        while time.time() - start < args.timeout:
+            v.pump(0.2)
+            t = time.time() - start
+            e, n, up = v.pos
+            if t - last_print > 2:
+                last_print = t
+                print(f"  t={t:5.1f} E={e:6.1f} N={n:6.1f} up={up:4.1f} mode={v.mode}", flush=True)
+
+            if args.mission == "M7" and lidar_off_at is None and e > 8 and up > args.alt - 1:
+                v.set_param("SIM_GZ_LIDAR_F", 1, I32)
+                lidar_off_at = t
+                print(f"  LiDAR OFF at t={t:.1f}", flush=True)
+            if lidar_off_at is not None and t - lidar_off_at > 3 and lidar_off_at > 0:
+                v.set_param("SIM_GZ_LIDAR_F", 0, I32)
+                lidar_off_at = -1
+                print("  LiDAR ON", flush=True)
+
+            if v.is_mode(PX4_MAIN_AUTO, PX4_SUB_LOITER) and up > 1:
+                if hold_seen_at is None:
+                    hold_seen_at = t
+                    print(f"  Hold at t={t:.1f}, E={e:.2f} N={n:.2f}", flush=True)
+                if args.mission == "M8" and not resumed and t - hold_seen_at > 5:
+                    resumed = True
+                    hold_seen_at = None
+                    v.command(mavutil.mavlink.MAV_CMD_DO_SET_MODE, 1, PX4_MAIN_AUTO, PX4_SUB_MISSION)
+                    print("  -> back to Mission", flush=True)
+                elif (args.mission != "M8" or resumed) and hold_seen_at is not None and t - hold_seen_at > 4:
+                    break
+            if v.reached == count - 1:
+                print(f"  last waypoint reached at t={t:.1f} (no stop)", flush=True)
+                v.pump(2)
+                break
+        else:
+            print("  timeout", flush=True)
+
+        e, n, up = v.pos
+        print(f"[{args.mission}] end position E={e:.2f} N={n:.2f} up={up:.1f}", flush=True)
+        v.command(mavutil.mavlink.MAV_CMD_NAV_LAND)
+        deadline = time.time() + 30
+        while time.time() < deadline and v.landed != 1:
+            v.pump(0.5)
+    finally:
+        for name, (value, kind) in saved.items():
+            v.set_param(name, value, kind)
+        print(f"[{args.mission}] parameters restored", flush=True)
+
+
+if __name__ == "__main__":
+    main()
