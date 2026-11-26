@@ -38,7 +38,7 @@ sin_p = 2 * (q[:, 0] * q[:, 2] - q[:, 3] * q[:, 1]); pitch = np.degrees(np.arcsi
 sel = (ta >= th) & (ta <= t[i_s]); tilt_brake = float(np.max(np.abs(pitch[sel]))) if sel.any() else float("nan")
 hov = None
 try:
-    h = ds("hover_thrust_estimate"); hov = float(np.median(h["hover_thrust"]))
+    h = ds("hover_thrust_estimate"); ok = (h["valid"] == 1) & np.isfinite(h["hover_thrust"]); hov = float(np.median(h["hover_thrust"][ok])) if ok.any() else None
 except StopIteration:
     pass
 print(json.dumps({"v_at_hold": round(v_at_hold, 2), "stop_dist": round(dist, 2), "stop_time": round(float(t[i_s] - th), 2),

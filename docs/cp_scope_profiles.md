@@ -41,7 +41,7 @@ Cảm biến 3D (Livox...) thay điều kiện này bằng FOV dọc.
 |---|---|---|
 | Khối lượng | 2,064 kg thân + 0,37 kg LiDAR = 2,434 kg | model SDF |
 | Lực đẩy tối đa, T/W | 4 × 8,55 N = 34,2 N, T/W = 1,43 | `motorConstant` × 1000² |
-| Hover | ~0,70 tính; airframe 4001 đặt `MPC_THR_HOVER` 0,60 (khớp máy không LiDAR) | **chưa đo** (`hover_thrust_estimate` ra NaN) |
+| Hover | **0,805** (thrust setpoint Z khi hover). Lực đẩy không tuyến tính theo ga: ω = 150 + 850·u (`SIM_GZ_EC_MIN/MAX`), T = k·ω² → tính ra 0,807. Không LiDAR: ~0,73. Airframe 4001 đặt `MPC_THR_HOVER` 0,60; bộ ước lượng kẹt ở trần 0,80 | **đo** 25/11/2026 |
 | Nghiêng tối đa giữ độ cao | 45,7° (lực đẩy không phải giới hạn) | tính |
 | Trễ: ra lệnh → bắt đầu phanh | 0,08–0,35 s (lớn nhất khi a nhỏ) | **đo** 22–25/11/2026 |
 | Gia tốc phanh đỉnh đạt được | 5,1 m/s² (jerk 8); 4,4 (jerk 4); trần 5,66 không chạm dưới ~8 m/s | **đo** |
@@ -77,6 +77,36 @@ Nhận xét: tăng jerk 4 → 8 chỉ rút quãng dừng ~22 % nhưng nghiêng t
 |---|---|---|---|---|---|---|---|
 | x500 SITL + `lidar_2d_360`, bay ≥ 5 m | 10 m | 2 m | 15° | 0,38 s | 4,9 m/s | **4 m/s** (3,9) | M3: từ 5,09 m/s dừng cách tường 2,52 m (nghiêng tới 30°) |
 
+Kiểm chứng 25/11/2026 (cruise 4 m/s, `CP_BRAKE_ANGLE` 15°, CP_DIST 2, CP_RANGE 10; clearance = tâm UAV tới mặt vật cản, nhỏ nhất cả chuyến):
+
+| Kịch bản | Độ cao | Clearance nhỏ nhất | Nghiêng lớn nhất | Kết quả |
+|---|---|---|---|---|
+| M1 khối | 5 m | 2,47 m | 12,8° | Dừng, Hold lần 1 |
+| M2 khối | 10 m | 2,48 | 13,2° | Dừng, Hold |
+| M3 tường, chạy đà 20 m | 5 m | 2,65 | 14,3° | Dừng, Hold |
+| M4 tường chéo 45° | 5 m | 2,52 | 15,0° | Dừng, Hold |
+| M5 dọc tường bên 1,5 m | 5 m | 2,26 (góc tường) | 14,0° | **Dừng sai** (A3, chưa sửa) |
+| M6 qua low_block | 5 m | — | 13,7° | Không dừng (đúng) |
+| M7 mất LiDAR 3 s | 5 m | — | 14,4° | NO_DATA → Hold sau 2,1 s |
+| M8 vào lại Mission | 5 m | 2,23 (lần phanh 2) | 12,9° | Phanh và Hold lại |
+| M1 khối | 2,5 m | 2,51 | 12,9° | Dừng, không vật cản giả |
+| M3 tường | 2,5 m | 2,61 | 14,0° | Dừng, không vật cản giả |
+
+Không chuyến nào vào CRITICAL. Nghiêng ≤ 15° đúng giới hạn đặt.
+
+Manual (Position mode, CP gốc upstream) — 26/11/2026, bay 5 m vào `single_block`, CP_DIST 2, CP_RANGE 10:
+
+| Kịch bản | `CP_GUIDE_ANG` | Gần nhất | Dừng ở | Nghiêng lớn nhất | Kết quả |
+|---|---|---|---|---|---|
+| Đẩy stick 2 m/s | 30 (mặc định) | 3,25 m | — | 9,6° | Gần dừng ~3,7 m rồi **trượt vòng qua khối** |
+| Đẩy stick 4 m/s | 30 | 2,62 | — | 15,9° | Còn 1,1 m/s ở 3 m, **trượt vòng qua khối** |
+| Đẩy stick 2 m/s | 0 | 3,58 | 3,60 | 3,7° | Dừng |
+| Đẩy stick 4 m/s | 0 | 2,04 | 2,73 | 9,3° | Dừng (vọt 0,7 m rồi lùi) |
+| Thả stick ở 6 m, 4 m/s (đã chậm còn 2,9) | 30 | 3,61 | 3,80 | 11,0° | Dừng |
+| Thả stick ở 3 m, 2 m/s (đã chậm còn 0,38) | 30 | 2,97 | 2,99 | 6,0° | Dừng |
+
+Stop-only cần `CP_GUIDE_ANG` = 0 (chưa đổi mặc định).
+
 Điều kiện đi kèm: vật cản phải cắt qua mặt phẳng quét (cao hơn độ cao bay + 2,7 m ở 10 m khi phanh 15°); vật mảnh hơn 0,1 m có thể không thấy ở 10 m.
 
 ## 6. Quy trình khi đổi cảm biến / máy bay
@@ -89,7 +119,7 @@ Nhận xét: tăng jerk 4 → 8 chỉ rút quãng dừng ~22 % nhưng nghiêng t
 
 ## 7. Việc còn mở / cải tiến
 
-- Đo `hover_thrust` thật của x500 có LiDAR (topic ra NaN), chỉnh `MPC_THR_HOVER` theo số đo.
+- `MPC_THR_HOVER` của airframe 4250 nên đặt 0,80 (trần của tham số) hoặc giảm khối lượng LiDAR mô phỏng (0,37 kg là nặng) — chưa đổi.
 - Chưa đo vọt lố độ cao và ga tối đa khi phanh với jerk cao.
 - Đo trên máy thật: trễ, gia tốc phanh, nhiễu và tỉ lệ điểm "ma" (D6) của cảm biến thật.
 - Lỗi A8: `v_safe` tính theo `brake_accel` (30°) — nên đồng bộ với góc nghiêng chốt ở mục 5 (vd. tính `v_safe` theo `normal_accel`).

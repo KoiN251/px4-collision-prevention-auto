@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import struct
 import time
 
 from pymavlink import mavutil
@@ -47,6 +48,7 @@ class Vehicle:
         self.m.wait_heartbeat(timeout=60)
         self.mode = (0, 0)
         self.pos = (0.0, 0.0, 0.0)
+        self.yaw = None  # [rad] NED heading, from ATTITUDE
         self.landed = None
         self.armed = False
         self.reached = -1
@@ -72,6 +74,8 @@ class Vehicle:
             self.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
         elif kind == "LOCAL_POSITION_NED":
             self.pos = (msg.y, msg.x, -msg.z)  # ENU
+        elif kind == "ATTITUDE":
+            self.yaw = msg.yaw
         elif kind == "EXTENDED_SYS_STATE":
             self.landed = msg.landed_state
         elif kind == "MISSION_ITEM_REACHED":
@@ -86,10 +90,14 @@ class Vehicle:
             self.m.mav.param_request_read_send(self.m.target_system, self.m.target_component, name.encode(), -1)
             msg = self.m.recv_match(type="PARAM_VALUE", blocking=True, timeout=1)
             if msg and msg.param_id.rstrip("\x00") == name:
+                if msg.param_type == I32:  # PX4 sends integer params bytewise inside the float field
+                    return struct.unpack("<i", struct.pack("<f", msg.param_value))[0]
                 return msg.param_value
         raise RuntimeError(f"cannot read {name}")
 
     def set_param(self, name: str, value: float, kind: int):
+        if kind == I32:  # bytewise encoding, otherwise 1 arrives as 1065353216
+            value = struct.unpack("<f", struct.pack("<i", int(value)))[0]
         self.m.mav.param_set_send(self.m.target_system, self.m.target_component, name.encode(), value, kind)
         self.pump(0.3)
 
@@ -136,6 +144,7 @@ def main():
     parser.add_argument("--speed", type=float, default=2.0, help="MPC_XY_CRUISE for the test [m/s] (default 2)")
     parser.add_argument("--cp-dist", type=float, default=2.0)
     parser.add_argument("--cp-range", type=float, default=10.0)
+    parser.add_argument("--cp-brake-angle", type=float, default=None, help="CP_BRAKE_ANGLE for the test [deg]")
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--url", default="udpin:0.0.0.0:14540")
     args = parser.parse_args()
@@ -145,6 +154,8 @@ def main():
 
     test_params = {"CP_DIST": (args.cp_dist, F32), "CP_RANGE": (args.cp_range, F32), "MPC_XY_CRUISE": (args.speed, F32),
                    "CP_AUTO_EN": (1, I32), "SIM_GZ_LIDAR_F": (0, I32)}
+    if args.cp_brake_angle is not None:
+        test_params["CP_BRAKE_ANGLE"] = (args.cp_brake_angle, F32)
     saved = {name: (v.get_param(name), kind) for name, (_, kind) in test_params.items()}
     for name, (value, kind) in test_params.items():
         v.set_param(name, value, kind)

@@ -167,4 +167,12 @@ src/lib/collision_stop/
 - Chưa chạy kịch bản Manual.
 - `feature/cp-stop-only` (7c02383): chỉ xóa code VFH, chưa build lại.
 - 2026-11-22/25: đo phanh x500 SITL (`Tools/simulation/cp_stop/calibration/run_calibration.sh ACC:SPEED[:JERK]`, CP tắt, Hold từ vận tốc ổn định). Trễ 0,08–0,35 s, a đỉnh ≤ 5,1 m/s², jerk 4→8 rút quãng dừng ~22 %, nghiêng +4°. **Scope chốt: R 10 m, CP_DIST 2 m, nghiêng ≤ 15° → v_scope 4 m/s.** Chi tiết: `docs/cp_scope_profiles.md`.
+- 2026-11-25: **lỗi script kịch bản**: `set_param` gửi tham số INT32 như float → PX4 nhận 1 thành 1065353216 (đã làm hỏng `COM_RC_IN_MODE`, `NAV_DLL_ACT` trong `parameters.bson` của SITL; đã sửa về 1 và 2, script đã mã hóa đúng). Kết quả cũ vẫn đúng (`CP_AUTO_EN`, `SIM_GZ_LIDAR_F` chỉ cần ≠ 0). Hover thật x500 có LiDAR = 0,805 (không phải 0,70).
+- 2026-11-25: kiểm chứng scope 4 m/s (`SCENARIO_ARGS="--cp-brake-angle 15" run_scenarios.sh M1:5:4 ...`): mọi lần dừng trước vật cản đều ≥ 2,23 m (tâm UAV), nghiêng ≤ 15°, không CRITICAL; bay 2,5 m không vật cản giả. M5 vẫn dừng sai (A3). Bảng chi tiết trong `docs/cp_scope_profiles.md`. `scenarios/summarize_run.py` in tóm tắt JSON sau mỗi chuyến.
+- Kịch bản Manual: `run_scenarios.sh MP:5:4` (đẩy stick tới khi dừng) / `MR:5:4:6` (thả stick ở 6 m). **Cần tắt QGroundControl**: QGC gửi stick 0 qua cổng GCS chính và PX4 ưu tiên nguồn đó.
+- 2026-11-26: **chạy Manual lần đầu** (Position mode, CP gốc upstream, CP_DIST 2, CP_RANGE 10, bay 5 m vào `single_block`). Script `run_manual.py` bù expo 0,6 + `MAN_DEADZONE` của stick và lái theo yaw (bám đường N = 0). Báo cáo trong `report/out/2026-11-26/`, log `scenarios/manual_v1.out`, `manual_guide0.out`.
+  - Giảm tốc bắt đầu ~9 m (đúng CP_RANGE). Với `CP_GUIDE_ANG` 30 (mặc định): đẩy stick liên tục thì UAV **trượt sang bên và vòng qua khối** (2 m/s: đứng ~3,7 m rồi trượt; 4 m/s: còn 1,1 m/s ở 3 m, gần nhất 2,62 m) — trái mục tiêu stop-only.
+  - `CP_GUIDE_ANG` 0: dừng hẳn. 2 m/s → 3,58 m (nghiêng 3,7°); 4 m/s → gần nhất 2,04 m rồi lùi về 2,73 m (nghiêng 9,3°).
+  - Thả stick (M2): ở 6 m (đang 2,9 m/s) dừng 3,80 m; ở 3 m (đã chậm còn 0,38 m/s) dừng 2,99 m. CP đã hạ tốc trước khi thả nên drag là đủ — M2 chưa gây nguy hiểm trong cấu hình này.
+  - Đề xuất (chưa làm): đặt `CP_GUIDE_ANG` 0 cho stop-only; Manual dừng xa (~3,6 m) hơn Auto (~2,5 m) với CP_DIST 2.
 - 2026-11-23: Gazebo được nâng lên 13.7.0 → phải `cmake .` + `ninja px4` lại trong `build/px4_sitl_default` (lỗi thiếu `libgz-transport13.so.13.6.0`).

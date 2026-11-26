@@ -3,8 +3,11 @@
 #
 #   Tools/simulation/cp_stop/scenarios/run_scenarios.sh                 # default set below
 #   Tools/simulation/cp_stop/scenarios/run_scenarios.sh M1:5:2 M3:5:5   # MISSION:ALT:SPEED
+#   Tools/simulation/cp_stop/scenarios/run_scenarios.sh MP:5:4 MR:5:4:6  # Manual push / release at 6 m
 #
 # Needs: make px4_sitl_default built, Tools/simulation/cp_stop/install.sh run once, pymavlink, pyulog.
+# Extra run_scenario.py options: SCENARIO_ARGS="--cp-brake-angle 15" run_scenarios.sh ...
+# Extra run_manual.py options:   MANUAL_ARGS="--cp-guide-ang 0" run_scenarios.sh MP:5:4
 # Reports: Tools/simulation/cp_stop/report/out/<date>/<mission>_alt<A>_v<S>.html
 
 set -uo pipefail
@@ -32,7 +35,7 @@ stop_sim() {
 }
 
 for spec in "${SPECS[@]}"; do
-	IFS=: read -r MISSION ALT SPEED <<<"${spec}"
+	IFS=: read -r MISSION ALT SPEED REL <<<"${spec}"
 	NAME="${MISSION}_alt${ALT}_v${SPEED}"
 	echo "=== ${NAME}"
 	stop_sim
@@ -46,7 +49,13 @@ for spec in "${SPECS[@]}"; do
 	done
 	sleep 8
 
-	python3 "${HERE}/scenarios/run_scenario.py" "${MISSION}" --alt "${ALT}" --speed "${SPEED}" | tee "${WORK}/${NAME}_mission.log"
+	if [[ "${MISSION}" == MP || "${MISSION}" == MR ]]; then
+		# Manual: MP:ALT:SPEED (push until stopped) / MR:ALT:SPEED:RELEASE_DIST (release the stick)
+		[ -n "${REL:-}" ] && NAME="${NAME}_r${REL}"
+		python3 "${HERE}/scenarios/run_manual.py" "${MISSION}" --alt "${ALT}" --speed "${SPEED}" ${REL:+--release-dist "${REL}"} ${MANUAL_ARGS:-} | tee "${WORK}/${NAME}_mission.log"
+	else
+		python3 "${HERE}/scenarios/run_scenario.py" "${MISSION}" --alt "${ALT}" --speed "${SPEED}" ${SCENARIO_ARGS:-} | tee "${WORK}/${NAME}_mission.log"
+	fi
 	sleep 2
 	stop_sim
 
@@ -57,5 +66,6 @@ for spec in "${SPECS[@]}"; do
 	fi
 	python3 "${HERE}/report/cp_flight_report.py" "${log}" -o "${OUT_DIR}/${NAME}.html" \
 		--title "CP test ${MISSION} - alt ${ALT} m - cruise ${SPEED} m/s ($(basename "${log}"))" | head -2
+	echo "SUMMARY ${NAME} $(python3 "${HERE}/scenarios/summarize_run.py" "${log}")"
 done
 echo "Reports in ${OUT_DIR}"
