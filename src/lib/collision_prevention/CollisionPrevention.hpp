@@ -60,6 +60,10 @@
 #include <uORB/topics/vehicle_attitude.h>
 #include <uORB/topics/vehicle_command.h>
 
+#include <lib/collision_stop/core/ObstacleMap.hpp>
+#include <lib/collision_stop/core/SensorFusion.hpp>
+#include <lib/collision_stop/core/StopLimiter.hpp>
+
 using namespace time_literals;
 
 class CollisionPrevention : public ModuleParams
@@ -90,29 +94,23 @@ public:
 	// Expose the configured delay so downstream speed governors use the same timing margin.
 	float getSensorDelay() const { return _param_cp_delay.get(); }
 
-	struct SafeVelocityResult { // result of the safe velocity calculation
-		bool valid{false};
-		bool braking_required{false};
-		bool critical{false};
-		float safe_velocity{INFINITY};
-		float obstacle_distance{INFINITY};
-		float stopping_distance{INFINITY};
-		float measured_velocity_parallel{0.f};
-		matrix::Vector2f obstacle_direction{};
-	};
+	using SafeVelocityResult = collision_stop::SafeVelocityResult; // computed by collision_stop::StopLimiter
 	// Calculate safe velocity using the default Manual collision-prevention distance.
 	SafeVelocityResult calculateSafeVelocity(const matrix::Vector2f &travel_direction,
 			const matrix::Vector2f &measured_velocity, float max_jerk, float max_braking_accel);
 	// Calculate safe velocity with an explicit minimum clearance, used by Auto.
 	SafeVelocityResult calculateSafeVelocity(const matrix::Vector2f &travel_direction,
 			const matrix::Vector2f &measured_velocity, float max_jerk, float max_braking_accel,
-			float min_distance_to_keep);
+			float min_distance_to_keep, float path_half_width = INFINITY);
 
-	// end fix
+	/** Fused obstacle map (body frame) and vehicle heading used to orient it, for collision_stop adapters */
+	const collision_stop::ObstacleMap &obstacleMap() const { return _obstacle_map_body_frame; }
+	float vehicleYaw() const { return _vehicle_yaw; }
 
-	static constexpr int BIN_COUNT =
-		sizeof(obstacle_distance_s::distances) / sizeof(obstacle_distance_s::distances[0]); // 72
-	static constexpr int BIN_SIZE = 360 / BIN_COUNT; // cannot be lower than 5 degrees, should divide 360 evenly
+	static constexpr int BIN_COUNT = collision_stop::kBinCount; // 72
+	static constexpr int BIN_SIZE = collision_stop::kBinSize; // 5 deg
+	static_assert(BIN_COUNT == sizeof(obstacle_distance_s::distances) / sizeof(obstacle_distance_s::distances[0]),
+		      "collision_stop map must match obstacle_distance");
 
 protected:
 	/** Aggregates the sensor data into an internal obstacle map in body frame */
@@ -124,10 +122,7 @@ protected:
 	/** Calculate the constrained setpoint considering the current obstacle distances, acceleration setpoint and velocity setpoint */
 	void _calculateConstrainedSetpoint(matrix::Vector2f &setpoint_accel, const matrix::Vector2f &setpoint_vel);
 
-	obstacle_distance_s _obstacle_map_body_frame{};
-	bool _data_fov[BIN_COUNT] {};
-	uint64_t _data_timestamps[BIN_COUNT] {};
-	uint16_t _data_maxranges[BIN_COUNT] {}; /**< in cm */
+	collision_stop::ObstacleMap _obstacle_map_body_frame{}; /**< fused map, filled by collision_stop::SensorFusion */
 
 	void _addDistanceSensorData(distance_sensor_s &distance_sensor, const matrix::Quatf &vehicle_attitude);
 
@@ -197,6 +192,7 @@ private:
 	bool _data_stale{true}; 		/**< states if the data is stale */
 	bool _was_active{false};		/**< states if the collision prevention interferes with the user input */
 	bool _obstacle_data_present{false};	/**< states if obstacle data is present */
+	bool _initial_scan_checked{false};	/**< the scan published before construction was considered (#13) */
 
 	int _setpoint_index{};			/**< index of the setpoint*/
 	matrix::Vector2f _setpoint_dir{};		/**< direction of the setpoint*/
@@ -220,7 +216,7 @@ private:
 	uORB::SubscriptionData<obstacle_distance_s> _sub_obstacle_distance{ORB_ID(obstacle_distance)}; /**< obstacle distances received form a range sensor */
 	uORB::SubscriptionMultiArray<distance_sensor_s> _distance_sensor_subs{ORB_ID::distance_sensor};
 
-	static constexpr uint64_t RANGE_STREAM_TIMEOUT_US{500_ms};
+	static constexpr uint64_t RANGE_STREAM_TIMEOUT_US{collision_stop::kRangeStreamTimeoutUs};
 	static constexpr uint64_t TIMEOUT_HOLD_US{5_s};
 
 	hrt_abstime	_last_timeout_warning{0};
@@ -260,6 +256,9 @@ private:
 	 * @param obstacle, obstacle_distance message to be publsihed
 	 */
 	void _publishObstacleDistance(obstacle_distance_s &obstacle);
+
+	/** Log a scan rejected by SensorFusion */
+	void _reportScanResult(collision_stop::ScanResult result, uint8_t frame);
 
 	/**
 	 * Publishes vehicle command.

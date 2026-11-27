@@ -76,10 +76,8 @@ bool FlightTaskAuto::activate(const trajectory_setpoint_s &last_setpoint)
 
 	_updateTrajConstraints();
 	_is_emergency_braking_active = false;
-
 	_time_last_cruise_speed_override = 0;
-
-	_resetCollisionStop();
+	_collision_stop.reset(); // collision stop hook
 
 	return ret;
 }
@@ -174,10 +172,7 @@ bool FlightTaskAuto::update()
 					       && !_yaw_sp_aligned;
 	bool force_zero_velocity_setpoint = should_wait_for_yaw_align || _is_emergency_braking_active;
 	_updateTrajConstraints();
-	_updateCollisionPreventionConstraints(force_zero_velocity_setpoint);
-	_updateCollisionHoldRequest(force_zero_velocity_setpoint);
-	_publishCollisionStopStatus(force_zero_velocity_setpoint);
-
+	_updateCollisionStop(force_zero_velocity_setpoint); // collision stop hook
 	PositionSmoothing::PositionSmoothingSetpoints smoothed_setpoints;
 	_position_smoothing.generateSetpoints(
 		_position,
@@ -853,305 +848,22 @@ void FlightTaskAuto::updateParams()
 	_param_mpc_land_alt1.set(math::max(_param_mpc_land_alt1.get(), _param_mpc_land_alt2.get()));
 }
 
-void FlightTaskAuto::_updateCollisionPreventionConstraints(bool &force_zero_velocity_setpoint)
+void FlightTaskAuto::_updateCollisionStop(bool &force_zero_velocity_setpoint)
 {
-	const bool applicable_type = _type == WaypointType::position
-				     || _type == WaypointType::velocity
-				     || _type == WaypointType::loiter;
-	const uint8_t nav_state = _sub_vehicle_status.get().nav_state;
-
-	// Mission, Hold and RTL share this task, so activate() does not run between them:
-	// clear latches and pending requests on every mode change.
-	if (nav_state != _collision_last_nav_state) {
-		_resetCollisionStop();
-		_collision_last_nav_state = nav_state;
-	}
-
-	// CP Auto only protects Mission. Takeoff / land items are excluded by the waypoint type.
-	const bool is_mission = nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_MISSION;
-
-	// Debug status (P3): reset every cycle, filled along the branches below.
-	collision_stop_status_s &status = _collision_stop_status;
-	status = collision_stop_status_s{};
-	status.state = collision_stop_status_s::STATE_INACTIVE;
-	status.nav_state = nav_state;
-	status.waypoint_type = static_cast<uint8_t>(_type);
-	status.safe_velocity = NAN;
-	status.obstacle_distance = NAN;
-	status.stopping_distance = NAN;
-	status.measured_velocity_parallel = NAN;
-	status.obstacle_direction[0] = status.obstacle_direction[1] = NAN;
-	status.travel_direction[0] = status.travel_direction[1] = NAN;
-	status.closest_distance = NAN;
-	status.cruise_speed_limit = NAN;
-	status.max_velocity_limit = NAN;
-	status.max_accel_xy = NAN;
-	status.normal_accel_xy = NAN;
-	status.brake_accel_xy = NAN;
-
-	// active by CP_DIST, AUTO_EN and only for applicable types
-	if (_param_cp_auto_en.get() <= 0 || !_collision_prevention.is_active() || !applicable_type || !is_mission) {
-		status.inactive_reason = (_param_cp_auto_en.get() <= 0 || !_collision_prevention.is_active())
-					 ? collision_stop_status_s::INACTIVE_PARAM
-					 : (!is_mission ? collision_stop_status_s::INACTIVE_NAV_STATE : collision_stop_status_s::INACTIVE_WAYPOINT_TYPE);
-		return;
-	}
-
-	const float cp_normal_tilt = math::radians(math::constrain(_param_cp_max_angle.get(), 0.f, 45.f));
-	const float cp_brake_tilt = math::radians(math::constrain(_param_cp_brake_angle.get(), 0.f, 45.f));
-
-	const float cp_normal_accel_xy = tanf(cp_normal_tilt) * CONSTANTS_ONE_G;
-	const float cp_brake_accel_xy = tanf(cp_brake_tilt) * CONSTANTS_ONE_G;
-
-	const float normal_accel_xy = math::min(_param_mpc_acc_hor.get(), cp_normal_accel_xy);
-	const float brake_accel_xy = math::max(normal_accel_xy, cp_brake_accel_xy);
-
-	_position_smoothing.setMaxAccelerationXY(normal_accel_xy);
-	status.normal_accel_xy = normal_accel_xy;
-	status.brake_accel_xy = brake_accel_xy;
-	status.max_accel_xy = normal_accel_xy;
-
-	_collision_prevention.update();
-	status.obstacle_data_present = _collision_prevention.obstacleDataPresent();
-	status.closest_distance = _collision_prevention.getClosestDistance();
-	// If no distance sensor data is available, force the vehicle to stop and warn the user
-	if (!_collision_prevention.obstacleDataPresent()) {
-		const hrt_abstime now = hrt_absolute_time();
-
-		if (_collision_no_data_start == 0) {
-			_collision_no_data_start = now;
-		}
-
-		_collision_clear_start = 0;
-
-		// If the vehicle is already stopped, don't request a hold again
-		force_zero_velocity_setpoint = true;
-		_position_smoothing.setMaxAccelerationXY(brake_accel_xy);
-		_position_smoothing.setCruiseSpeed(0.f);
-		_position_smoothing.setMaxVelocityXY(0.f);
-		status.state = collision_stop_status_s::STATE_NO_DATA;
-		status.no_data_duration = (now - _collision_no_data_start) * 1e-6f;
-		status.max_accel_xy = brake_accel_xy;
-		status.cruise_speed_limit = 0.f;
-		status.max_velocity_limit = 0.f;
-
-		if (now - _collision_last_no_data_warning > 1_s) {
-			mavlink_log_critical(&_mavlink_log_pub, "Collision Prevention: distance sensor data lost\t");
-			_collision_last_no_data_warning = now;
-		}
-
-		if (now - _collision_no_data_start > 1_s) {
-			_collision_hold_wanted = true;
-		}
-
-		return;
-	}
-
-	_collision_no_data_start = 0;
-	matrix::Vector2f travel_direction{};
-
-	if (Vector2f(_velocity_setpoint).isAllFinite() && Vector2f(_velocity_setpoint).longerThan(0.1f)) {
-		travel_direction = Vector2f(_velocity_setpoint);
-
-	} else if (Vector2f(_position_setpoint).isAllFinite()) {
-		travel_direction = Vector2f(_position_setpoint) - Vector2f(_position);
-
-	} else {
-		return;
-	}
-
-	if (!travel_direction.longerThan(0.1f)) {
-		status.state = collision_stop_status_s::STATE_NO_DIRECTION;
-		return;
-	}
-
-	const auto safe_velocity = _collision_prevention.calculateSafeVelocity(
-						   travel_direction,
-						   _velocity.xy(),
-						   _param_mpc_jerk_auto.get(),
-						   brake_accel_xy);
-
-	const Vector2f travel_direction_unit = travel_direction.unit_or_zero();
-	status.travel_direction[0] = travel_direction_unit(0);
-	status.travel_direction[1] = travel_direction_unit(1);
-	status.safe_velocity_valid = safe_velocity.valid;
-	status.braking_required = safe_velocity.braking_required;
-	status.critical = safe_velocity.critical;
-	status.safe_velocity = safe_velocity.safe_velocity;
-	status.obstacle_distance = safe_velocity.obstacle_distance;
-	status.stopping_distance = safe_velocity.stopping_distance;
-	status.measured_velocity_parallel = safe_velocity.measured_velocity_parallel;
-	status.obstacle_direction[0] = safe_velocity.obstacle_direction(0);
-	status.obstacle_direction[1] = safe_velocity.obstacle_direction(1);
-
-	if (!safe_velocity.valid) {
-		status.state = collision_stop_status_s::STATE_CLEAR;
-
-		if (_collision_braking_active) {
-			const hrt_abstime now = hrt_absolute_time();
-
-			if (_collision_clear_start == 0) {
-				_collision_clear_start = now;
-			}
-
-			status.state = collision_stop_status_s::STATE_CLEAR_LATCHED;
-			status.clear_duration = (now - _collision_clear_start) * 1e-6f;
-			status.max_accel_xy = brake_accel_xy;
-			status.cruise_speed_limit = 0.f;
-			status.max_velocity_limit = 0.f;
-
-			force_zero_velocity_setpoint = true;
-			_position_smoothing.setMaxAccelerationXY(brake_accel_xy);
-			_position_smoothing.setCruiseSpeed(0.f);
-			_position_smoothing.setMaxVelocityXY(0.f);
-
-			if (now - _collision_clear_start > 1_s) {
-				_collision_braking_active = false;
-				_collision_clear_start = 0;
-				_collision_hold_request = CollisionHoldRequest::none;
-				_collision_hold_request_attempts = 0;
-			}
-		}
-
-		return;
-	}
-
-	_collision_clear_start = 0;
-
-	const float constrained_velocity = math::max(0.f, safe_velocity.safe_velocity);
-
-	_position_smoothing.setCruiseSpeed(math::min(_mc_cruise_speed, constrained_velocity));
-	_position_smoothing.setMaxVelocityXY(math::min(_param_mpc_xy_vel_max.get(), constrained_velocity));
-	status.state = collision_stop_status_s::STATE_LIMITING;
-	status.cruise_speed_limit = math::min(_mc_cruise_speed, constrained_velocity);
-	status.max_velocity_limit = math::min(_param_mpc_xy_vel_max.get(), constrained_velocity);
-
-	if (safe_velocity.braking_required || safe_velocity.critical) {
-		_collision_braking_active = true;
-		_position_smoothing.setMaxAccelerationXY(brake_accel_xy);
-		status.state = collision_stop_status_s::STATE_BRAKING;
-		status.max_accel_xy = brake_accel_xy;
-	}
-
-	if (safe_velocity.critical) {
-		force_zero_velocity_setpoint = true;
-		status.state = collision_stop_status_s::STATE_CRITICAL;
-	}
-
-	// Stopped in front of the obstacle: hand over to Hold (no RC needed, unlike POSCTL).
-	if (_collision_braking_active && _isCollisionStopConfirmed()) {
-		_collision_hold_wanted = true;
-	}
-}
-
-void FlightTaskAuto::_updateCollisionHoldRequest(bool &force_zero_velocity_setpoint)
-{
-	const hrt_abstime now = hrt_absolute_time();
-	const bool hold_wanted = _collision_hold_wanted;
-	_collision_hold_wanted = false;
-
-	if (_collision_hold_request == CollisionHoldRequest::none) {
-		if (hold_wanted) {
-			_requestCollisionHold();
-			_collision_hold_request = CollisionHoldRequest::pending;
-			_collision_hold_request_attempts = 1;
-			_collision_hold_request_time = now;
-			_collision_hold_request_count++;
-		}
-
-	} else if (_collision_hold_request == CollisionHoldRequest::pending) {
-		const vehicle_status_s &vehicle_status = _sub_vehicle_status.get();
-		vehicle_command_ack_s ack;
-
-		while (_vehicle_command_ack_sub.update(&ack)) {
-			if (ack.command == vehicle_command_s::VEHICLE_CMD_DO_SET_MODE
-			    && ack.target_system == vehicle_status.system_id
-			    && ack.target_component == vehicle_status.component_id
-			    && ack.timestamp >= _collision_hold_request_time
-			    && ack.result != vehicle_command_ack_s::VEHICLE_CMD_RESULT_IN_PROGRESS) {
-				_collision_hold_ack_result = ack.result;
-
-				if (ack.result == vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED) {
-					_collision_hold_request = CollisionHoldRequest::accepted;
-				}
-			}
-		}
-
-		// Rejected or no ack: retry every second, give up after COLLISION_HOLD_MAX_ATTEMPTS.
-		if (_collision_hold_request == CollisionHoldRequest::pending && now - _collision_hold_request_time > 1_s) {
-			if (_collision_hold_request_attempts < COLLISION_HOLD_MAX_ATTEMPTS) {
-				_requestCollisionHold();
-				_collision_hold_request_attempts++;
-				_collision_hold_request_time = now;
-				_collision_hold_request_count++;
-
-			} else {
-				_collision_hold_request = CollisionHoldRequest::failed;
-				mavlink_log_critical(&_mavlink_log_pub, "Collision Prevention: Hold request failed (result %d), holding position\t",
-						     static_cast<int>(_collision_hold_ack_result));
-			}
-		}
-	}
-
-	// Hold could not be entered: keep the vehicle stopped in Mission until the pilot changes mode.
-	if (_collision_hold_request == CollisionHoldRequest::failed) {
-		force_zero_velocity_setpoint = true;
-	}
-}
-
-void FlightTaskAuto::_resetCollisionStop()
-{
-	_collision_braking_active = false;
-	_collision_hold_request = CollisionHoldRequest::none;
-	_collision_hold_wanted = false;
-	_collision_hold_request_attempts = 0;
-	_collision_hold_ack_result = UINT8_MAX;
-	_collision_hold_request_time = 0;
-	_collision_clear_start = 0;
-	_collision_no_data_start = 0;
-	_collision_last_no_data_warning = 0;
-}
-
-void FlightTaskAuto::_publishCollisionStopStatus(bool force_zero_velocity_setpoint)
-{
-	// Debug only: copies decisions already taken, never feeds back into control.
-	collision_stop_status_s &status = _collision_stop_status;
-	status.force_zero_velocity = force_zero_velocity_setpoint;
-	status.velocity_xy = _velocity.xy().norm();
-	status.stop_confirmed = _isCollisionStopConfirmed();
-	status.braking_latched = _collision_braking_active;
-	status.hold_requested = _collision_hold_request != CollisionHoldRequest::none;
-	status.hold_request_state = static_cast<uint8_t>(_collision_hold_request);
-	status.hold_request_attempts = _collision_hold_request_attempts;
-	status.hold_ack_result = _collision_hold_ack_result;
-	status.hold_request_count = _collision_hold_request_count;
-	status.timestamp = hrt_absolute_time();
-	_collision_stop_status_pub.publish(status);
-}
-
-bool FlightTaskAuto::_isCollisionStopConfirmed() const
-{
-	return !_velocity.xy().longerThan(_param_cp_stop_vel.get());
-}
-
-void FlightTaskAuto::_requestCollisionHold()
-{
+	CollisionStopAuto::Input in{};
 	const vehicle_status_s &vehicle_status = _sub_vehicle_status.get();
-
-	vehicle_command_s command{};
-	command.command = vehicle_command_s::VEHICLE_CMD_DO_SET_MODE;
-	command.param1 = 1.f;
-	command.param2 = static_cast<float>(PX4_CUSTOM_MAIN_MODE_AUTO);
-	command.param3 = static_cast<float>(PX4_CUSTOM_SUB_MODE_AUTO_LOITER);
-
-	command.target_system = vehicle_status.system_id;
-	command.target_component = vehicle_status.component_id;
-	command.source_system = vehicle_status.system_id;
-	command.source_component = vehicle_status.component_id;
-
-	command.confirmation = false;
-	command.from_external = false;
-	command.timestamp = hrt_absolute_time();
-
-	_vehicle_command_pub.publish(command);
+	in.nav_state = vehicle_status.nav_state;
+	in.waypoint_type = static_cast<uint8_t>(_type);
+	in.applicable_waypoint_type = _type == WaypointType::position || _type == WaypointType::velocity
+				      || _type == WaypointType::loiter;
+	in.position = _position.xy();
+	in.velocity = _velocity.xy();
+	in.position_setpoint = _position_setpoint.xy();
+	in.velocity_setpoint = _velocity_setpoint.xy();
+	in.mc_cruise_speed = _mc_cruise_speed;
+	in.xy_vel_max = _param_mpc_xy_vel_max.get();
+	in.acc_hor = _param_mpc_acc_hor.get();
+	in.jerk = _param_mpc_jerk_auto.get();
+	in.emergency_braking = _is_emergency_braking_active;
+	_collision_stop.update(in, _position_smoothing, force_zero_velocity_setpoint);
 }

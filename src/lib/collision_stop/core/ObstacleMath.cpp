@@ -55,7 +55,7 @@ void project_distance_on_horizontal_plane(float &distance, const float yaw, cons
 }
 
 bool project_ray_on_horizontal_plane(const float ray_angle_body, const matrix::Quatf &q_world_vehicle,
-					     const float vehicle_yaw, float &horizontal_angle_body, float &horizontal_scale)
+				     const float vehicle_yaw, float &horizontal_angle_body, float &horizontal_scale)
 {
 	if (!PX4_ISFINITE(ray_angle_body) || !PX4_ISFINITE(vehicle_yaw) || !q_world_vehicle.isAllFinite()
 	    || q_world_vehicle.length() < 0.95f || q_world_vehicle.length() > 1.05f) {

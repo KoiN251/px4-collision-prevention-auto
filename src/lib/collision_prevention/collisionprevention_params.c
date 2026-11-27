@@ -110,19 +110,6 @@ PARAM_DEFINE_INT32(CP_GO_NO_DATA, 0);
 PARAM_DEFINE_INT32(CP_AUTO_EN, 0);
 
 /**
- * Minimum distance the vehicle should keep to obstacles in autonomous flight
- *
- * This is separate from CP_DIST, which remains the minimum distance used by
- * manual collision prevention.
- *
- * @min 0.1
- * @max 15
- * @unit m
- * @group Multicopter Position Control
- */
-PARAM_DEFINE_FLOAT(CP_AUTO_DIST, 6.0f);
-
-/**
  * Maximum tilt angle when autonomous collision prevention is active
  *
  * Limits the horizontal acceleration requested by autonomous collision prevention
@@ -136,23 +123,14 @@ PARAM_DEFINE_FLOAT(CP_AUTO_DIST, 6.0f);
 PARAM_DEFINE_FLOAT(CP_MAX_ANGLE, 10.0f);
 
 /**
- * Vehicle XY velocity threshold for collision stop detection
- *
- * @min 0.05
- * @max 1
- * @unit m/s
- * @group Multicopter Position Control
- */
-PARAM_DEFINE_FLOAT(CP_STOP_VEL, 0.2f);
-
-/**
  * Maximum tilt angle used for autonomous collision braking
  *
- * Allows stronger braking than normal autonomous collision prevention tilt.
+ * Braking acceleration = tan(angle) * g, also used to compute the safe velocity.
+ * Keep it within the tilt the obstacle sensor tolerates (2D lidar: see docs/cp_scope_profiles.md).
  *
  * @min 0
  * @max 45
  * @unit deg
  * @group Multicopter Position Control
  */
-PARAM_DEFINE_FLOAT(CP_BRAKE_ANGLE, 30.0f);
+PARAM_DEFINE_FLOAT(CP_BRAKE_ANGLE, 15.0f);

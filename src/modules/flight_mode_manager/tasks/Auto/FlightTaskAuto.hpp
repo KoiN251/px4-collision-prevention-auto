@@ -53,15 +53,7 @@
 #include <lib/stick_yaw/StickYaw.hpp>
 #include <lib/weather_vane/WeatherVane.hpp>
 #include "StickAccelerationXY.hpp"
-
-#include <lib/collision_prevention/CollisionPrevention.hpp>
-#include <uORB/topics/vehicle_command.h>
-#include <uORB/topics/collision_stop_status.h>
-#include <uORB/topics/vehicle_command_ack.h>
-#include <commander/px4_custom_mode.h>
-
-#include <systemlib/mavlink_log.h>
-#include <uORB/topics/mavlink_log.h>
+#include <lib/collision_stop/px4/CollisionStopAuto.hpp> // collision stop hook
 
 /**
  * This enum has to agree with position_setpoint_s type definition
@@ -120,14 +112,7 @@ protected:
 	bool _generateHeadingAlongTraj(); /**< Generates heading along trajectory. */
 	bool isTargetModified() const;
 	void _updateTrajConstraints();
-
-	void _updateCollisionPreventionConstraints(bool &force_zero_velocity_setpoint);
-
-	bool _isCollisionStopConfirmed() const;
-	void _requestCollisionHold();
-	void _updateCollisionHoldRequest(bool &force_zero_velocity_setpoint); /**< send Hold, check ack, retry */
-	void _resetCollisionStop(); /**< clear all collision-stop latches and timers */
-	void _publishCollisionStopStatus(bool force_zero_velocity_setpoint); /**< collision-stop debug (P3), no effect on control */
+	void _updateCollisionStop(bool &force_zero_velocity_setpoint); // collision stop hook
 
 	void rcHelpModifyYaw(float &yaw_sp);
 
@@ -148,13 +133,6 @@ protected:
 	float _mc_cruise_speed{NAN}; /**< Requested cruise speed. If not valid, default cruise speed is used. */
 	WaypointType _type{WaypointType::idle}; /**< Type of current target triplet. */
 
-	uORB::Publication<vehicle_command_s> _vehicle_command_pub{ORB_ID(vehicle_command)};
-	uORB::Publication<collision_stop_status_s> _collision_stop_status_pub{ORB_ID(collision_stop_status)};
-	collision_stop_status_s _collision_stop_status{}; /**< filled by _updateCollisionPreventionConstraints() */
-	uint16_t _collision_hold_request_count{0};
-	uORB::Subscription _vehicle_command_ack_sub{ORB_ID(vehicle_command_ack)};
-	orb_advert_t _mavlink_log_pub{nullptr};
-
 	uORB::SubscriptionData<home_position_s>			_sub_home_position{ORB_ID(home_position)};
 	uORB::SubscriptionData<vehicle_status_s>		_sub_vehicle_status{ORB_ID(vehicle_status)};
 
@@ -166,9 +144,8 @@ protected:
 	bool _yaw_sp_aligned{false};
 
 	PositionSmoothing _position_smoothing;
-	CollisionPrevention _collision_prevention{this};
+	CollisionStopAuto _collision_stop{this}; // collision stop hook
 	Vector3f _unsmoothed_velocity_setpoint;
-
 	Sticks _sticks{this};
 	StickAccelerationXY _stick_acceleration_xy{this};
 	StickYaw _stick_yaw{this};
@@ -177,22 +154,6 @@ protected:
 	WaypointType _type_previous{WaypointType::idle}; /**< Previous type of current target triplet. */
 	bool _is_emergency_braking_active{false};
 	bool _want_takeoff{false};
-
-	bool _collision_braking_active{false};
-
-	// Hold request after a collision stop / data loss (values match collision_stop_status HOLD_*)
-	enum class CollisionHoldRequest : uint8_t { none = 0, pending = 1, accepted = 2, failed = 3 };
-	static constexpr uint8_t COLLISION_HOLD_MAX_ATTEMPTS{3};
-	CollisionHoldRequest _collision_hold_request{CollisionHoldRequest::none};
-	bool _collision_hold_wanted{false};          /**< set by the CP logic for this cycle */
-	uint8_t _collision_hold_request_attempts{0};
-	uint8_t _collision_hold_ack_result{UINT8_MAX}; /**< last DO_SET_MODE ack result, UINT8_MAX = none */
-	hrt_abstime _collision_hold_request_time{0};
-	uint8_t _collision_last_nav_state{UINT8_MAX};
-
-	hrt_abstime _collision_no_data_start{0};
-	hrt_abstime _collision_last_no_data_warning{0};
-	hrt_abstime _collision_clear_start{0};
 
 	DEFINE_PARAMETERS_CUSTOM_PARENT(FlightTask,
 					(ParamFloat<px4::params::MPC_XY_CRUISE>) _param_mpc_xy_cruise,
@@ -206,8 +167,6 @@ protected:
 					(ParamFloat<px4::params::MPC_ACC_UP_MAX>) _param_mpc_acc_up_max,
 					(ParamFloat<px4::params::MPC_ACC_DOWN_MAX>) _param_mpc_acc_down_max,
 					(ParamFloat<px4::params::MPC_JERK_AUTO>) _param_mpc_jerk_auto,
-					(ParamInt<px4::params::CP_AUTO_EN>) _param_cp_auto_en,
-					(ParamFloat<px4::params::CP_MAX_ANGLE>) _param_cp_max_angle,
 					(ParamFloat<px4::params::MPC_XY_TRAJ_P>) _param_mpc_xy_traj_p,
 					(ParamFloat<px4::params::MPC_XY_ERR_MAX>) _param_mpc_xy_err_max,
 					(ParamFloat<px4::params::MPC_LAND_SPEED>) _param_mpc_land_speed,
@@ -220,9 +179,7 @@ protected:
 					(ParamFloat<px4::params::MPC_Z_V_AUTO_UP>) _param_mpc_z_v_auto_up,
 					(ParamFloat<px4::params::MPC_Z_V_AUTO_DN>) _param_mpc_z_v_auto_dn,
 					(ParamFloat<px4::params::MPC_TKO_SPEED>) _param_mpc_tko_speed,
-					(ParamFloat<px4::params::MPC_TKO_RAMP_T>) _param_mpc_tko_ramp_t,
-					(ParamFloat<px4::params::CP_BRAKE_ANGLE>) _param_cp_brake_angle,
-					(ParamFloat<px4::params::CP_STOP_VEL>) _param_cp_stop_vel
+					(ParamFloat<px4::params::MPC_TKO_RAMP_T>) _param_mpc_tko_ramp_t
 				       );
 
 private:

@@ -4,14 +4,21 @@
 World: Tools/simulation/cp_stop/worlds/cp_obstacle_course.sdf (spawn at the origin).
 Coordinates below are Gazebo ENU metres (x = East, y = North) relative to the spawn.
 
-  M1  lane A, straight into single_block                 -> stop ~CP_DIST before it, Hold ACCEPTED
+  M1  lane A, straight into single_block                 -> stop ~CP_DIST before it, stays in Mission
   M2  = M1 (use --alt 10 to compare ground-hit influence)
   M3  lane A, run-up 20 m then into wide_wall (speed sweep with --speed)
   M4  lane C, 45 deg approach into wide_wall
   M5  lane B, along side_wall at 1.5 m                    -> must NOT stop (known bug A3: it will)
   M6  lane B, over low_block (3 m tall) at 5 m            -> must NOT stop
-  M7  = M1 with a 3 s LiDAR dropout (SIM_GZ_LIDAR_F) while cruising -> NO_DATA -> Hold
-  M8  = M1, then switch back to Mission 5 s after Hold     -> brake and Hold again
+  M7  = M1 with a 3 s LiDAR dropout (SIM_GZ_LIDAR_F) while cruising -> NO_DATA stop, continues
+      CP_RESUME_T after the data is back, then stops at the block
+  M8  = M1, then stay 10 s in front of the block           -> stays stopped in Mission, no drift
+  M9  path 0.6 m beside single_block                       -> stop
+  M10 path 1.1 m beside single_block                       -> pass or stop (A16: corridor edge +/-0.1-0.3 m)
+  M11 = M1, single_block removed 5 s after the stop        -> mission continues CP_RESUME_T later
+  M12 waypoint 2.6 m before single_block, then sideways   -> no stop, mission completes
+
+A stop is detected from the CP STATUSTEXT ("Collision Prevention: stopped, ..."), a resume from "path clear".
 
 The script sets CP_DIST, CP_AUTO_EN, CP_RANGE, MPC_XY_CRUISE for the test and restores the
 previous values at the end (SITL keeps parameters in parameters.bson).
@@ -22,6 +29,7 @@ from __future__ import annotations
 import argparse
 import math
 import struct
+import subprocess
 import time
 
 from pymavlink import mavutil
@@ -35,6 +43,14 @@ MISSIONS = {
     "M6": [(0, 30), (38, 30)],  # ends > 10 m before side_wall (x = 50)
     "M7": [(45, 0)],
     "M8": [(45, 0)],
+    # CP_PATH_W corridor edge (single_block face at N = 1.5): path 0.6 m beside it must stop,
+    # path 1.1 m beside it must pass (CP_PATH_W 0.8 m)
+    "M9": [(0, 2.1), (45, 2.1)],
+    "M11": [(45, 0)],
+    # waypoint 2.6 m in front of single_block (CP_DIST 2), then sideways: slowing down at the waypoint
+    # near an obstacle must not stop the mission
+    "M12": [(20.9, 0), (20.9, -12)],
+    "M10": [(0, 2.6), (45, 2.6)],
 }
 
 F32 = mavutil.mavlink.MAV_PARAM_TYPE_REAL32
@@ -107,6 +123,14 @@ class Vehicle:
 
     def is_mode(self, main: int, sub: int) -> bool:
         return self.mode == (main, sub)
+
+
+def move_model(name: str, x: float, y: float, z: float, world: str = "cp_obstacle_course"):
+    """Move a (static) Gazebo model, e.g. to clear the path while the vehicle is stopped."""
+    req = f'name: "{name}", position: {{x: {x}, y: {y}, z: {z}}}'
+    subprocess.run(["gz", "service", "-s", f"/world/{world}/set_pose", "--reqtype", "gz.msgs.Pose",
+                    "--reptype", "gz.msgs.Boolean", "--timeout", "2000", "--req", req],
+                   check=False, capture_output=True)
 
 
 def upload_mission(v: Vehicle, home_lat: float, home_lon: float, waypoints_enu, alt: float):
@@ -182,10 +206,14 @@ def main():
         print(f"[{args.mission}] mission started ({count} items)", flush=True)
 
         start = time.time()
-        hold_seen_at = None
-        resumed = False
+        stop_seen_at = None
+        stops = 0
+        resumes = 0
+        last_stop_text = ""
+        block_removed = False
         lidar_off_at = None
         last_print = 0.0
+        log_seen = len(v.log)
         while time.time() - start < args.timeout:
             v.pump(0.2)
             t = time.time() - start
@@ -193,6 +221,22 @@ def main():
             if t - last_print > 2:
                 last_print = t
                 print(f"  t={t:5.1f} E={e:6.1f} N={n:6.1f} up={up:4.1f} mode={v.mode}", flush=True)
+
+            for text in v.log[log_seen:]:
+                if "Collision Prevention: stopped" in text:
+                    stops += 1
+                    stop_seen_at = t
+                    last_stop_text = text
+                    print(f"  CP stop at t={t:.1f}, E={e:.2f} N={n:.2f}: {text}", flush=True)
+                elif "Collision Prevention: path clear" in text:
+                    resumes += 1
+                    stop_seen_at = None
+                    print(f"  CP resume at t={t:.1f}, E={e:.2f} N={n:.2f}", flush=True)
+            log_seen = len(v.log)
+
+            if v.is_mode(PX4_MAIN_AUTO, PX4_SUB_LOITER) and up > 1:
+                print(f"  unexpected Hold at t={t:.1f}", flush=True)
+                break
 
             if args.mission == "M7" and lidar_off_at is None and e > 8 and up > args.alt - 1:
                 v.set_param("SIM_GZ_LIDAR_F", 1, I32)
@@ -203,31 +247,38 @@ def main():
                 lidar_off_at = -1
                 print("  LiDAR ON", flush=True)
 
-            if v.is_mode(PX4_MAIN_AUTO, PX4_SUB_LOITER) and up > 1:
-                if hold_seen_at is None:
-                    hold_seen_at = t
-                    print(f"  Hold at t={t:.1f}, E={e:.2f} N={n:.2f}", flush=True)
-                if args.mission == "M8" and not resumed and t - hold_seen_at > 5:
-                    resumed = True
-                    hold_seen_at = None
-                    v.command(mavutil.mavlink.MAV_CMD_DO_SET_MODE, 1, PX4_MAIN_AUTO, PX4_SUB_MISSION)
-                    print("  -> back to Mission", flush=True)
-                elif (args.mission != "M8" or resumed) and hold_seen_at is not None and t - hold_seen_at > 4:
+            if args.mission == "M11" and stop_seen_at is not None and not block_removed and t - stop_seen_at > 5:
+                move_model("single_block", 25, 200, 10)
+                block_removed = True
+                print(f"  single_block removed at t={t:.1f}", flush=True)
+
+            if stop_seen_at is not None:
+                if args.mission == "M11":
+                    wait = math.inf  # block removed after 5 s: expect the resume and the end of the mission
+                elif args.mission == "M7":
+                    wait = 4 if "obstacle" in last_stop_text else math.inf  # NO_DATA stop must resume
+                else:
+                    wait = 10 if args.mission == "M8" else 4
+                if t - stop_seen_at > wait:
+                    print(f"  stopped {wait:.0f} s at E={e:.2f} N={n:.2f}, mode={v.mode}", flush=True)
                     break
             if v.reached == count - 1:
-                print(f"  last waypoint reached at t={t:.1f} (no stop)", flush=True)
+                print(f"  last waypoint reached at t={t:.1f} (stops {stops}, resumes {resumes})", flush=True)
                 v.pump(2)
                 break
         else:
             print("  timeout", flush=True)
 
         e, n, up = v.pos
-        print(f"[{args.mission}] end position E={e:.2f} N={n:.2f} up={up:.1f}", flush=True)
+        print(f"[{args.mission}] end position E={e:.2f} N={n:.2f} up={up:.1f} stops {stops} resumes {resumes}",
+              flush=True)
         v.command(mavutil.mavlink.MAV_CMD_NAV_LAND)
         deadline = time.time() + 30
         while time.time() < deadline and v.landed != 1:
             v.pump(0.5)
     finally:
+        if args.mission == "M11":
+            move_model("single_block", 25, 0, 10)
         for name, (value, kind) in saved.items():
             v.set_param(name, value, kind)
         print(f"[{args.mission}] parameters restored", flush=True)

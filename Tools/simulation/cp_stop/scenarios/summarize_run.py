@@ -105,9 +105,38 @@ def main():
     }
     if cs is not None:
         states = cs["state"]
-        names = ["INACTIVE", "NO_DATA", "NO_DIRECTION", "CLEAR", "CLEAR_LATCHED", "LIMITING", "BRAKING", "CRITICAL"]
+        if "stop_count" in cs:
+            names = ["INACTIVE", "NO_DATA", "NO_DIRECTION", "CLEAR", "STOPPED", "LIMITING", "BRAKING", "BLOCKED",
+                     "UNKNOWN_AHEAD"]
+        else:  # logs before 26/11/2026 (Hold based)
+            names = ["INACTIVE", "NO_DATA", "NO_DIRECTION", "CLEAR", "CLEAR_LATCHED", "LIMITING", "BRAKING", "CRITICAL"]
         out["cp_states"] = {names[s]: int(np.sum(states == s)) for s in np.unique(states) if s < len(names)}
-        out["hold_requests"] = int(np.max(cs["hold_request_count"])) if len(states) else 0
+        if "hold_request_count" in cs:
+            out["hold_requests"] = int(np.max(cs["hold_request_count"])) if len(states) else 0
+        if "stop_count" in cs:
+            out["stops"] = int(np.max(cs["stop_count"])) if len(states) else 0
+            # first forced stop: where the vehicle came to rest and how far from the obstacle
+            stopped = cs["stopped"].astype(bool)
+            if stopped.any():
+                i0 = int(np.argmax(stopped))
+                t0 = cs["timestamp"][i0]
+                i_rest = int(np.searchsorted(lp["timestamp"], t0))
+                while i_rest < len(t) - 1 and spd[i_rest] > 0.1:
+                    i_rest += 1
+                d, name = clearance(obstacles, e[i_rest], n[i_rest], up[i_rest])
+                out["stop"] = {"t": round(float(t[i_rest] - t[0]), 1), "E": round(float(e[i_rest]), 2),
+                               "N": round(float(n[i_rest]), 2), "clearance": round(d, 2), "obstacle": name,
+                               "reason": int(cs["stop_reason"][i0])}
+                # drift while stopped (position hold in Mission)
+                in_stop = np.interp(lp["timestamp"], cs["timestamp"], stopped.astype(float)) > 0.5
+                i_end = i_rest
+                while i_end < len(t) - 1 and in_stop[i_end + 1]:
+                    i_end += 1  # first stop only
+                seg = np.zeros(len(t), dtype=bool)
+                seg[i_rest:i_end + 1] = True
+                if seg.any():
+                    out["stop"]["drift_m"] = round(float(np.max(np.hypot(e[seg] - e[i_rest], n[seg] - n[i_rest]))), 2)
+            out["nav_states"] = sorted(int(x) for x in np.unique(ns))
     print(json.dumps(out))
 
 

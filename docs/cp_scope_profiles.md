@@ -105,7 +105,22 @@ Manual (Position mode, CP gốc upstream) — 26/11/2026, bay 5 m vào `single_b
 | Thả stick ở 6 m, 4 m/s (đã chậm còn 2,9) | 30 | 3,61 | 3,80 | 11,0° | Dừng |
 | Thả stick ở 3 m, 2 m/s (đã chậm còn 0,38) | 30 | 2,97 | 2,99 | 6,0° | Dừng |
 
-Stop-only cần `CP_GUIDE_ANG` = 0 (chưa đổi mặc định).
+Stop-only cần `CP_GUIDE_ANG` = 0: đã đặt trong airframe 4250 (26/11), máy thật cần đặt tham số này.
+
+Sau khi tách thư viện `collision_stop` và sửa lỗi (26/11/2026, `CP_PATH_W` 0,8 m, `CP_BRAKE_ANGLE` 15°; `scenarios/fix_v4.out`, `fix_manual.out`):
+
+| Kịch bản | Trước (25/11) | Sau |
+|---|---|---|
+| M1 / M2 / M8 | dừng 2,23–2,48 m | dừng 2,56–2,59 m, Hold lần 1 (M8: 2 lần) |
+| M3 tường | 2,65 m; giảm tốc khi qua khối cách 8 m | 2,65 m; không giảm tốc khi qua khối |
+| M4 chéo 45° | 2,52 m | 2,50 m |
+| M5 dọc tường | **dừng sai** ở góc tường | **bay hết đường**, cách tường 1,56 m, không phanh |
+| M6 / M7 | OK | OK (M7: Hold sau mất dữ liệu) |
+| Bay 2,5 m (M1 / M3) | 2,51 / 2,61 m | 2,61 / 2,68 m |
+| Manual đẩy stick 4 m/s | — | dừng 2,58 m (gần nhất 2,04 m), không vòng qua |
+| Manual thả stick ở 6 m | 3,80 m | 3,76 m |
+
+Nghiêng ≤ 15°, không CRITICAL ở mọi chuyến.
 
 Điều kiện đi kèm: vật cản phải cắt qua mặt phẳng quét (cao hơn độ cao bay + 2,7 m ở 10 m khi phanh 15°); vật mảnh hơn 0,1 m có thể không thấy ở 10 m.
 

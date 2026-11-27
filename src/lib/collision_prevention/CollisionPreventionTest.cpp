@@ -57,7 +57,7 @@ class TestCollisionPrevention : public CollisionPrevention
 public:
 	TestCollisionPrevention() : CollisionPrevention(nullptr) {}
 	void paramsChanged() {CollisionPrevention::updateParamsImpl();}
-	obstacle_distance_s &getObstacleMap() {return _obstacle_map_body_frame;}
+	collision_stop::ObstacleMap &getObstacleMap() {return _obstacle_map_body_frame;}
 	void test_addDistanceSensorData(distance_sensor_s &distance_sensor, const Quatf &attitude)
 	{
 		_addDistanceSensorData(distance_sensor, attitude);
@@ -86,9 +86,9 @@ public:
 		_obstacle_map_body_frame.min_distance = 100;
 		_obstacle_map_body_frame.max_distance = max_range_cm;
 		_obstacle_map_body_frame.distances[bin] = distance_cm;
-		_data_timestamps[bin] = timestamp;
-		_data_maxranges[bin] = max_range_cm;
-		_data_fov[bin] = true;
+		_obstacle_map_body_frame.data_timestamps[bin] = timestamp;
+		_obstacle_map_body_frame.data_maxranges[bin] = max_range_cm;
+		_obstacle_map_body_frame.data_fov[bin] = true;
 		_updateObstacleData();
 	}
 };
@@ -342,7 +342,8 @@ TEST_F(CollisionPreventionTest, testPurgeOldData)
 			cp.paramsChanged();
 		}
 
-		if (i < 6) {
+		// bins 0-9 were last written i * 100 ms ago and expire after collision_stop::kRangeStreamTimeoutUs
+		if (static_cast<uint64_t>(i) * 100000 <= collision_stop::kRangeStreamTimeoutUs) {
 			// THEN: If the data is new enough, the velocity setpoint should stay the same as the input
 			// Note: direction will change slightly due to guidance
 			EXPECT_FLOAT_EQ(original_setpoint.norm(), modified_setpoint.norm());
@@ -408,7 +409,8 @@ TEST_F(CollisionPreventionTest, testNoRangeData)
 		//advance time by 0.1 seconds but no new message comes in
 		mocked_time = mocked_time + 100000;
 
-		if (i < 5) {
+		// the only scan is i * 100 ms old, the map is stale from collision_stop::kRangeStreamTimeoutUs on
+		if (static_cast<uint64_t>(i) * 100000 < collision_stop::kRangeStreamTimeoutUs) {
 			// THEN: If the data is new enough, the velocity setpoint should stay the same as the input
 			// Note: direction will change slightly due to guidance
 			EXPECT_FLOAT_EQ(original_setpoint.norm(), modified_setpoint.norm());
@@ -1097,6 +1099,7 @@ TEST_F(CollisionPreventionTest, addObstacleSensorDataProjectsTiltBeforeSectoring
 	// A right-facing ray remains in body sector 18 after a roll, but is
 	// projected to the horizontal plane before it is stored.
 	TestCollisionPrevention rolled_cp;
+
 	for (uint16_t &distance : obstacle_msg.distances) {
 		distance = UINT16_MAX;
 	}
@@ -1109,6 +1112,7 @@ TEST_F(CollisionPreventionTest, addObstacleSensorDataProjectsTiltBeforeSectoring
 	// Combined roll/pitch changes the horizontal bearing, so a 45 degree
 	// lidar sector must be allowed to populate the neighboring body sector.
 	TestCollisionPrevention remapped_cp;
+
 	for (uint16_t &distance : obstacle_msg.distances) {
 		distance = UINT16_MAX;
 	}
@@ -1117,72 +1121,75 @@ TEST_F(CollisionPreventionTest, addObstacleSensorDataProjectsTiltBeforeSectoring
 	const float combined_roll = math::radians(20.f);
 	const float combined_pitch = math::radians(10.f);
 	remapped_cp.test_addObstacleSensorData(obstacle_msg, 0.f,
-							Quatf(Eulerf(combined_roll, combined_pitch, 0.f)));
-		EXPECT_NE(remapped_cp.getObstacleMap().distances[8], UINT16_MAX);
-		EXPECT_NE(remapped_cp.getObstacleMap().distances[9], UINT16_MAX);
-		EXPECT_LT(remapped_cp.getObstacleMap().distances[8], 1000);
-		EXPECT_EQ(remapped_cp.getObstacleMap().distances[8], remapped_cp.getObstacleMap().distances[9]);
+					       Quatf(Eulerf(combined_roll, combined_pitch, 0.f)));
+	EXPECT_NE(remapped_cp.getObstacleMap().distances[8], UINT16_MAX);
+	EXPECT_NE(remapped_cp.getObstacleMap().distances[9], UINT16_MAX);
+	EXPECT_LT(remapped_cp.getObstacleMap().distances[8], 1000);
+	EXPECT_EQ(remapped_cp.getObstacleMap().distances[8], remapped_cp.getObstacleMap().distances[9]);
 
-		for (int i = 0; i < CollisionPrevention::BIN_COUNT; i++) {
-			if (i != 8 && i != 9) {
-				EXPECT_EQ(remapped_cp.getObstacleMap().distances[i], UINT16_MAX) << i;
-			}
-		}
-
-		// A sector crossing 0 degrees must update both neighboring bins.
-		TestCollisionPrevention boundary_cp;
-		for (uint16_t &distance : obstacle_msg.distances) {
-			distance = UINT16_MAX;
-		}
-
-		obstacle_msg.angle_offset = -1.f;
-		obstacle_msg.distances[0] = 500;
-		boundary_cp.test_addObstacleSensorData(obstacle_msg, 0.f);
-		EXPECT_EQ(boundary_cp.getObstacleMap().distances[71], 500);
-		EXPECT_EQ(boundary_cp.getObstacleMap().distances[0], 500);
-		for (int i = 1; i < CollisionPrevention::BIN_COUNT - 1; i++) {
-			EXPECT_EQ(boundary_cp.getObstacleMap().distances[i], UINT16_MAX) << i;
-		}
-
-		// A clear reading must not overwrite a nearer reading in an overlapping
-		// raw sector from the same lidar message.
-		TestCollisionPrevention merge_cp;
-		obstacle_msg.distances[1] = obstacle_msg.max_distance + 1;
-		merge_cp.test_addObstacleSensorData(obstacle_msg, 0.f);
-		EXPECT_EQ(merge_cp.getObstacleMap().distances[71], 500);
-		EXPECT_EQ(merge_cp.getObstacleMap().distances[0], 500);
-		EXPECT_EQ(merge_cp.getObstacleMap().distances[1], obstacle_msg.max_distance + 1);
-
-		// Sentinel readings remain useful if the attitude is invalid. In-range
-		// readings are intentionally skipped because their projected range is
-		// undefined without a valid attitude.
-		TestCollisionPrevention invalid_attitude_cp;
-		for (uint16_t &distance : obstacle_msg.distances) {
-			distance = UINT16_MAX;
-		}
-
-		obstacle_msg.angle_offset = 0.f;
-		obstacle_msg.distances[0] = 0;
-		invalid_attitude_cp.test_addObstacleSensorData(obstacle_msg, 0.f, Quatf(0.f, 0.f, 0.f, 0.f));
-		EXPECT_EQ(invalid_attitude_cp.getObstacleMap().distances[0], 0);
-	}
-
-	TEST_F(CollisionPreventionTest, addObstacleSensorDataRejectsUnsupportedResolution)
-	{
-		TestCollisionPrevention cp;
-		obstacle_distance_s obstacle_msg{};
-		obstacle_msg.frame = obstacle_msg.MAV_FRAME_BODY_FRD;
-		obstacle_msg.increment = 1.f;
-		obstacle_msg.min_distance = 20;
-		obstacle_msg.max_distance = 2000;
-		obstacle_msg.distances[0] = 500;
-
-		cp.test_addObstacleSensorData(obstacle_msg, 0.f);
-
-		for (int i = 0; i < CollisionPrevention::BIN_COUNT; i++) {
-			EXPECT_EQ(cp.getObstacleMap().distances[i], UINT16_MAX) << i;
+	for (int i = 0; i < CollisionPrevention::BIN_COUNT; i++) {
+		if (i != 8 && i != 9) {
+			EXPECT_EQ(remapped_cp.getObstacleMap().distances[i], UINT16_MAX) << i;
 		}
 	}
+
+	// A sector crossing 0 degrees must update both neighboring bins.
+	TestCollisionPrevention boundary_cp;
+
+	for (uint16_t &distance : obstacle_msg.distances) {
+		distance = UINT16_MAX;
+	}
+
+	obstacle_msg.angle_offset = -1.f;
+	obstacle_msg.distances[0] = 500;
+	boundary_cp.test_addObstacleSensorData(obstacle_msg, 0.f);
+	EXPECT_EQ(boundary_cp.getObstacleMap().distances[71], 500);
+	EXPECT_EQ(boundary_cp.getObstacleMap().distances[0], 500);
+
+	for (int i = 1; i < CollisionPrevention::BIN_COUNT - 1; i++) {
+		EXPECT_EQ(boundary_cp.getObstacleMap().distances[i], UINT16_MAX) << i;
+	}
+
+	// A clear reading must not overwrite a nearer reading in an overlapping
+	// raw sector from the same lidar message.
+	TestCollisionPrevention merge_cp;
+	obstacle_msg.distances[1] = obstacle_msg.max_distance + 1;
+	merge_cp.test_addObstacleSensorData(obstacle_msg, 0.f);
+	EXPECT_EQ(merge_cp.getObstacleMap().distances[71], 500);
+	EXPECT_EQ(merge_cp.getObstacleMap().distances[0], 500);
+	EXPECT_EQ(merge_cp.getObstacleMap().distances[1], obstacle_msg.max_distance + 1);
+
+	// Sentinel readings remain useful if the attitude is invalid. In-range
+	// readings are intentionally skipped because their projected range is
+	// undefined without a valid attitude.
+	TestCollisionPrevention invalid_attitude_cp;
+
+	for (uint16_t &distance : obstacle_msg.distances) {
+		distance = UINT16_MAX;
+	}
+
+	obstacle_msg.angle_offset = 0.f;
+	obstacle_msg.distances[0] = 0;
+	invalid_attitude_cp.test_addObstacleSensorData(obstacle_msg, 0.f, Quatf(0.f, 0.f, 0.f, 0.f));
+	EXPECT_EQ(invalid_attitude_cp.getObstacleMap().distances[0], 0);
+}
+
+TEST_F(CollisionPreventionTest, addObstacleSensorDataRejectsUnsupportedResolution)
+{
+	TestCollisionPrevention cp;
+	obstacle_distance_s obstacle_msg{};
+	obstacle_msg.frame = obstacle_msg.MAV_FRAME_BODY_FRD;
+	obstacle_msg.increment = 1.f;
+	obstacle_msg.min_distance = 20;
+	obstacle_msg.max_distance = 2000;
+	obstacle_msg.distances[0] = 500;
+
+	cp.test_addObstacleSensorData(obstacle_msg, 0.f);
+
+	for (int i = 0; i < CollisionPrevention::BIN_COUNT; i++) {
+		EXPECT_EQ(cp.getObstacleMap().distances[i], UINT16_MAX) << i;
+	}
+}
 
 
 TEST_F(CollisionPreventionTest, addObstacleSensorData_resolution_offset)
@@ -1623,13 +1630,16 @@ TEST_F(CollisionPreventionTest, twoMeterObstacleUsesAutoStoppingDistance)
 	cp.getObstacleMap().angle_offset = -180.f;
 	cp.test_setObstacleBin(24, 200, 3000, mocked_time);
 
+	// Without a corridor the obstacle is 1 m ahead along the path: critical for both distances.
 	const auto manual_result = cp.calculateSafeVelocity({1.f, 0.f}, {0.5f, 0.f}, 4.f, 2.f, 1.5f);
 	const auto auto_result = cp.calculateSafeVelocity({1.f, 0.f}, {0.5f, 0.f}, 4.f, 2.f, 2.5f);
-
-	EXPECT_TRUE(manual_result.valid);
-	EXPECT_TRUE(auto_result.valid);
-	EXPECT_FALSE(manual_result.critical);
+	EXPECT_TRUE(manual_result.critical);
 	EXPECT_TRUE(auto_result.critical);
+
+	// A3: it is 1.73 m beside the path, outside a 0.8 m corridor (CP_PATH_W): no constraint.
+	const auto corridor_result = cp.calculateSafeVelocity({1.f, 0.f}, {0.5f, 0.f}, 4.f, 2.f, 2.5f, 0.8f);
+	EXPECT_FALSE(corridor_result.valid);
+	EXPECT_FALSE(corridor_result.critical);
 }
 
 TEST_F(CollisionPreventionTest, obstacleBeyondCpRangeIsTreatedAsFree)

@@ -10,8 +10,13 @@ Ngôn ngữ làm việc: tiếng Việt (tên hàm, biến, comment code giữ t
 - Tài liệu:
   - `docs/cp_report_tong_hop.md` (+ hình trong `docs/cp_report_media/`): **báo cáo tổng hợp mới nhất (19/11/2026)** — xử lý dữ liệu, Manual, Auto, khuyết điểm (D*, M*, A*) và đề xuất. Chuyển từ file .docx; đọc file này trước khi sửa code.
   - `docs/collision_prevention_safety_layer_report.md`: tài liệu thiết kế stop-only cũ.
+  - `docs/collision_stop_module.md`: **cấu trúc thư viện `src/lib/collision_stop`** (từ 26/11/2026), từng phần, hook upstream, tham số.
+  - `docs/collision_stop_source_guide.md`: **giải thích source theo một chu kỳ điều khiển (27/11/2026)**: hook → nhập dữ liệu → StopLimiter (ví dụ số) → BrakeStateMachine (thứ tự ưu tiên, bảng state) → smoother, đối chiếu `collision_stop_status`, giới hạn đã biết.
+  - `docs/collision_stop_review.md`: **review 26/11/2026**: quy ước tên PX4, lỗi R1–R4 tìm khi review, danh sách test, đánh giá mức sẵn sàng.
+  - `docs/cp_issue_status.md`: **bảng trạng thái mọi lỗi (D*, M*, A*, #) đã sửa / chưa sửa + phân loại K1–K8**. Cập nhật khi sửa lỗi.
   - `docs/cp_scope_profiles.md`: **scope CP theo cảm biến + máy bay** (công thức v_max, hồ sơ x500 đo được, ràng buộc nghiêng của LiDAR 2D, quy trình khi đổi cảm biến). Tính bằng `Tools/simulation/cp_stop/calibration/cp_scope_calc.py`. **Đổi cảm biến / khung → cập nhật file này.**
 - CP Auto (từ 20/11/2026) **chỉ chạy trong `AUTO_MISSION`** (Hold, RTL, Takeoff, Land không chạy). Trong Mission, item takeoff (type TAKEOFF) và đoạn hạ thẳng của land (type LAND) bị bỏ qua; đoạn bay ngang tới điểm land (navigator đổi thành WAYPOINT) vẫn được bảo vệ. "Go to location" của QGC chạy trong Hold nên **không** được bảo vệ.
+- **Hành vi Auto từ 26/11/2026 (bản 2): không đổi mode.** Vật cản trong `CP_DIST` (quãng dừng ≤ 0,2 m), mất dữ liệu, hay bin unknown trong hướng bay → ép vận tốc 0, giữ vị trí **ngay trong Mission**; đường trống (quãng dừng > 0,5 m) liên tục `CP_RESUME_T` (2 s) → Mission tự bay tiếp. Không lùi. Đã bỏ Hold và `CP_STOP_VEL`. Tia chạm thân: không lọc (D5), giả định thân nằm trong vùng chết LiDAR và driver không ghi 0 cho vùng đó.
 - Mục tiêu hiện tại: (1) refactor CP thành module tách rời dùng chung cho Manual và `FlightTaskAuto`, xử lý sensor tách riêng (mục 6); (2) viết báo cáo workflow Manual stop; (3) đọc source để hỗ trợ phát triển tiếp.
 
 ### Môi trường
@@ -30,6 +35,8 @@ Ngôn ngữ làm việc: tiếng Việt (tên hàm, biến, comment code giữ t
 Quy tắc: không sửa code upstream ngoài các điểm "móc" (hook) tối thiểu. Mọi logic mới đặt trong thư mục riêng.
 
 ## 3. Hiện trạng code (so với PX4 v1.17.0)
+
+> **Từ 26/11/2026 logic Auto đã chuyển sang `src/lib/collision_stop` (xem `docs/collision_stop_module.md`).** `FlightTaskAuto` chỉ còn hook (~25 dòng); các cờ / hàm `_updateCollisionPreventionConstraints()` mô tả dưới đây là lịch sử. `CollisionPrevention` còn là lớp nhập dữ liệu (dùng `SensorFusion`) và CP Manual của upstream.
 
 > Mục này được phân tích trên nhánh sạch 7404d59. Nhánh `cp-stop-only` có thêm phần xử lý LiDAR từ `cp-lidar-optimization` (`ObstacleMath`, thay đổi trong `CollisionPrevention.cpp`, test bổ sung), nên số dòng và chi tiết có thể khác. Kiểm tra lại trước khi dựa vào.
 
@@ -73,7 +80,9 @@ Manual vẫn là CP gốc của upstream (chỉnh gia tốc setpoint từ stick)
 Xử lý sensor: mỗi khi có dữ liệu mới, đưa vào bin nếu thỏa điều kiện (`_enterData()`).
 Điểm yếu chính (theo báo cáo): khi thả stick chỉ còn drag của Position mode, CP không chủ động phanh.
 
-## 4. Lỗi và rủi ro đã biết (chưa sửa)
+## 4. Lỗi và rủi ro đã biết
+
+> Trạng thái mới nhất của từng lỗi: `docs/cp_issue_status.md`. Ngày 26/11/2026 đã sửa 1, 4, 5 (Auto), 8, 9, 13 và A9–A11; 6 giảm nhẹ. Danh sách dưới giữ để tra lịch sử.
 
 1. **Latch `_collision_braking_active` không xả** khi `safe_velocity.valid`. Chỉ xả trong nhánh `!valid` (sau 1 s) hoặc `activate()`. Hậu quả: gửi POSCTL nhầm khi xe chậm lại mà không có vật cản chặn.
 2. ~~Nhánh **mất dữ liệu không reset latch**.~~ **Đã sửa 20/11/2026**: reset toàn bộ latch/timer/yêu cầu Hold mỗi khi `nav_state` đổi (`_resetCollisionStop()`). Mission/Hold/RTL dùng chung `FlightTaskIndex::Auto` nên `activate()` không chạy khi chuyển qua nhau.
@@ -94,11 +103,11 @@ Xử lý sensor: mỗi khi có dữ liệu mới, đưa vào bin nếu thỏa đ
 
 - `0` = vật cản quá gần; `max_distance + 1` = trống; `UINT16_MAX` = không biết. Đơn vị cm.
 - Dùng `BODY_FRD`, `angle_offset = 0`, `increment = 5`, 72 bin.
-- Không đưa **không-biết** vào bản đồ dưới dạng "trống". Bin chỉ thành unknown khi hết hạn 500 ms (`RANGE_STREAM_TIMEOUT_US`).
+- Không đưa **không-biết** vào bản đồ dưới dạng "trống". Bin chỉ thành unknown khi hết hạn **250 ms** (`collision_stop::kRangeStreamTimeoutUs`, upstream 500 ms; đổi 27/11/2026). Cần LiDAR ≥ ~10 Hz.
 - Không publish cùng một LiDAR qua cả `distance_sensor` và `obstacle_distance`.
 - Mã hóa mong muốn ở lớp xử lý cảm biến: tia +inf hoặc ≥ max → trống; −inf hoặc < min → 0; NaN → unknown; còn lại → số đo.
 
-## 6. Kiến trúc đề xuất (đang chuẩn bị làm)
+## 6. Kiến trúc (đã làm 26/11/2026, bước 1–5; bước 6 Manual chưa)
 
 Mục tiêu: giảm xung đột khi nâng phiên bản PX4 bằng cách đặt logic trong thư viện riêng, thuần C++, test được bằng gtest.
 
@@ -175,4 +184,15 @@ src/lib/collision_stop/
   - `CP_GUIDE_ANG` 0: dừng hẳn. 2 m/s → 3,58 m (nghiêng 3,7°); 4 m/s → gần nhất 2,04 m rồi lùi về 2,73 m (nghiêng 9,3°).
   - Thả stick (M2): ở 6 m (đang 2,9 m/s) dừng 3,80 m; ở 3 m (đã chậm còn 0,38 m/s) dừng 2,99 m. CP đã hạ tốc trước khi thả nên drag là đủ — M2 chưa gây nguy hiểm trong cấu hình này.
   - Đề xuất (chưa làm): đặt `CP_GUIDE_ANG` 0 cho stop-only; Manual dừng xa (~3,6 m) hơn Auto (~2,5 m) với CP_DIST 2.
+- 2026-11-26: **tách thư viện `collision_stop`** (core thuần C++ + adapter `CollisionStopAuto`, `CollisionPrevention` dùng `SensorFusion`). Bước 1 giữ nguyên hành vi: SITL M1/M3/M5/M7/M8 4 m/s khớp mốc 25/11 trong ±0,1 m. Bước 2 sửa lỗi (A1, A3, A4, A8–A11, A12 giảm nhẹ, #9, #13), tham số mới `CP_PATH_W` 0,8 m, `CP_BRAKE_ANGLE` mặc định 15°, xóa `CP_AUTO_DIST`, airframe 4250 đặt `CP_GUIDE_ANG` 0.
+  - Test: 33 (CollisionPrevention) + 16 (StopLimiter) + 11 (BrakeStateMachine) + 7 (ObstacleMath) pass. Lệnh: `make tests TESTFILTER=CollisionPrevention` rồi `cd build/px4_sitl_test && ctest -R "CollisionPrevention|StopLimiter|BrakeStateMachine|ObstacleMath"`.
+  - Build: `px4_sitl_default` OK, `px4_fmu-v6x_cpstop` OK.
+  - SITL Manual (`scenarios/fix_manual.out`, `CP_GUIDE_ANG` 0 từ airframe): đẩy stick 4 m/s dừng 2,58 m (gần nhất 2,04 m), thả stick ở 6 m dừng 3,76 m. Flash 6X 92,02 %.
+  - SITL Auto 4 m/s sau sửa (`scenarios/fix_v4.out`, so bằng `scenarios/compare_runs.py auto_v4.out fix_v4.out`): dừng trước vật cản 2,50–2,68 m, nghiêng ≤ 15°, không CRITICAL; **M5 bay hết dọc `side_wall` không phanh** (A3 hết); M3 không còn giảm tốc khi qua khối cách 8 m; không còn cảnh báo mất dữ liệu giả khi vào lại Mission (#13).
+- 2026-11-26 (review): đổi tên theo chuẩn PX4 (`kConstant`, namespace `sensor_fusion` / `stop_limiter`), astyle sạch; sửa R1 (Hold bị từ chối gửi lại mãi sau khi latch nhả), R2/R3 (`min_distance` chưa có → 655 m), R4 (timestamp cảm biến đi trước FC). Test CP: 100 pass (33 + 14 SensorFusion mới + 26 + 20 + 7); toàn bộ `make tests` 150/151 (antlr4 placeholder). Kịch bản SITL mới M9 (lệch 0,6 m → dừng) / M10 (lệch 1,1 m → đi qua) đều đúng; M1/M5/M8 vẫn đúng (`scenarios/review_v4.out`).
 - 2026-11-23: Gazebo được nâng lên 13.7.0 → phải `cmake .` + `ninja px4` lại trong `build/px4_sitl_default` (lỗi thiếu `libgz-transport13.so.13.6.0`).
+- 2026-11-26 (bản 2, dừng trong Mission): bỏ Hold / `CP_STOP_VEL`, thêm `CP_RESUME_T`, A13 (`unknown_ahead`). Test CP 103 pass (33 + 14 + 30 + 19 + 7). Build SITL + 6X OK (flash ~92,0 %). SITL (`scenarios/stopmission_v4.out`): M1/M8/M9 dừng 2,44–2,50 m, vẫn Mission, trôi khi đứng ≤ 0,15 m (M8 đứng 10 s); M5/M10 bay qua; M7 mất LiDAR → dừng, có dữ liệu lại 2 s → bay tiếp rồi dừng trước khối; M11 dời khối (gz `set_pose`) → bay tiếp đúng 2,0 s sau, hết mission; M12 waypoint cách khối 2,6 m → không dừng. Không có lần chuyển Hold nào trong Mission. Phát hiện: sau khi bay tiếp ở trạng thái Limiting, UAV **tăng tốc** bằng gia tốc phanh (A8) → nghiêng 17,5° (M7), chưa sửa. GZBridge ghi tia NaN/±inf thành trống nên SITL chưa tái hiện được A13 / vật cản quá gần.
+- 2026-11-26 (A15): gia tốc phanh chỉ dùng khi đang giảm tốc (v_dọc ≥ v_an_toàn − 0,1, trễ 0,3 m/s). Lý do nghiêng 17,5°: `CP_BRAKE_ANGLE` chỉ giới hạn quỹ đạo của smoother, bộ điều khiển vận tốc cộng thêm ~3° khi UAV chậm hơn quỹ đạo. Test CP 106 pass (BrakeStateMachine 22). SITL `scenarios/a15_v4.out`: M7 nghiêng 14,6°, các lần dừng 2,42–2,62 m. **A16 mới**: M10 (cách mặt khối 1,0 m) giờ dừng 4/4 lần do lệch ngang tính theo tâm bin 5° (sai số tới d·sin 2,5°), sát ngưỡng `CP_PATH_W` 0,8 (`scenarios/a15_m10.out`). **27/11/2026: chấp nhận A16, giữ nguyên logic** (dừng thừa an toàn hơn; mép hành lang thực tế `CP_PATH_W` ± 0,1–0,3 m). M10 dừng hay đi qua đều chấp nhận.
+
+- 2026-11-27 (chạy lại toàn bộ): CP gtest 5/5 nhóm, `make tests` 150/150, build SITL + 6X `cpstop` OK. SITL 25 kịch bản (`scenarios/full_1127.out`: M1–M12 ở 2 và 4 m/s, MP, MR) đều đúng kỳ vọng: dừng trước vật cản 2,32–2,61 m (tâm UAV), trôi khi đứng ≤ 0,23 m, nghiêng ≤ 15,2°, không CRITICAL, không lần nào dừng-đi lặp lại (mỗi lần chỉ 1 stop, trừ M7 = 2 như dự kiến), không Hold giữa mission; M5/M6/M12 bay hết, M11 bay tiếp 2,3 s sau khi dời khối; M10 dừng (A16, chấp nhận). Manual: MP gần nhất 2,05 m / dừng 2,62 m, MR dừng 3,79 m. Rà soát code không thấy lỗi cần sửa; ghi nhận: mất LiDAR ở 4 m/s → phát hiện sau 500 ms + quãng phanh ≈ 4,9 m, tổng ~7 m từ lúc mất (dư ~1 m so với CP_RANGE − CP_DIST = 8 m, vượt 4 m/s sẽ thiếu); hành lang kéo dài qua waypoint; vật cản tĩnh / mất cảm biến vĩnh viễn → đứng mãi. Giải thích source: `docs/collision_stop_source_guide.md`.
+- 2026-11-27 (timeout 250 ms): `kRangeStreamTimeoutUs` 500 → 250 ms (bin hết hạn + map hết tươi, Manual và Auto). Sửa 2 test upstream `testPurgeOldData` / `testNoRangeData` để tính theo hằng thay vì gắn 500 ms. CP gtest 5/5, `make tests` 150/150, build SITL + 6X OK (flash 92,01 %). SITL `scenarios/tout250.out`: M7 4 m/s phát hiện mất LiDAR sau 252 ms (trước 504 ms), tổng quãng từ lúc mất tới khi dừng 5,45 m (trước 6,45 m); M7 2 m/s, M1, M8, M5 vẫn đúng, không dừng giả. Chấp nhận: hành lang qua waypoint (thà dừng nhầm), kẹt vì vật cản tĩnh / mất cảm biến giao cho người lái hoặc failsafe (RTL / Hold không có CP Auto).

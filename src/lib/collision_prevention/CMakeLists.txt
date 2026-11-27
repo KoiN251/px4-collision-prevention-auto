@@ -33,11 +33,9 @@
 
 px4_add_library(CollisionPrevention
 	CollisionPrevention.cpp
-	ObstacleMath.cpp
 )
 target_compile_options(CollisionPrevention PRIVATE -Wno-cast-align) # TODO: fix and enable
 target_include_directories(CollisionPrevention PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(CollisionPrevention PRIVATE mathlib)
+target_link_libraries(CollisionPrevention PUBLIC collision_stop PRIVATE mathlib)
 
 px4_add_functional_gtest(SRC CollisionPreventionTest.cpp LINKLIBS CollisionPrevention)
-px4_add_unit_gtest(SRC ObstacleMathTest.cpp LINKLIBS CollisionPrevention)

@@ -38,25 +38,16 @@
  */
 
 #include "CollisionPrevention.hpp"
-#include "ObstacleMath.hpp"
+#include <lib/collision_stop/core/ObstacleMath.hpp>
 #include <px4_platform_common/events.h>
 
 using namespace matrix;
+using namespace collision_stop;
 
 CollisionPrevention::CollisionPrevention(ModuleParams *parent) :
 	ModuleParams(parent)
 {
-	static_assert(BIN_SIZE >= 5, "BIN_SIZE must be at least 5");
-	static_assert(360 % BIN_SIZE == 0, "BIN_SIZE must divide 360 evenly");
-
-	// initialize internal obstacle map
-	_obstacle_map_body_frame.frame = obstacle_distance_s::MAV_FRAME_BODY_FRD;
-	_obstacle_map_body_frame.increment = BIN_SIZE;
-	_obstacle_map_body_frame.min_distance = UINT16_MAX;
-
-	for (uint32_t i = 0 ; i < BIN_COUNT; i++) {
-		_obstacle_map_body_frame.distances[i] = UINT16_MAX;
-	}
+	// internal obstacle map: BODY_FRD, 72 bins of 5 deg, all unknown (see collision_stop::ObstacleMap)
 }
 
 hrt_abstime CollisionPrevention::getTime()
@@ -129,76 +120,22 @@ CollisionPrevention::SafeVelocityResult CollisionPrevention::calculateSafeVeloci
 
 CollisionPrevention::SafeVelocityResult CollisionPrevention::calculateSafeVelocity(
 	const Vector2f &travel_direction, const Vector2f &measured_velocity, float max_jerk, float max_braking_accel,
-	float min_distance_to_keep)
+	float min_distance_to_keep, float path_half_width)
 {
-	SafeVelocityResult result{};
-
-	const Vector2f travel_dir = travel_direction.unit_or_zero();
-
-	// Reject invalid motion limits instead of producing an unsafe estimate.
-	if (!_obstacle_data_present || !travel_dir.isAllFinite() || !measured_velocity.isAllFinite()
-	    || max_jerk <= FLT_EPSILON || max_braking_accel <= FLT_EPSILON) {
-		return result;
-	}
-	// Use the current time to account for sensor data age in the braking margin.
-	const hrt_abstime now = getTime();
-	// The effective clearance cannot be lower than either the sensor minimum or
-	// the minimum distance requested by the caller (Manual or Auto).
-	const float effective_min_distance_to_keep = math::max(_obstacle_map_body_frame.min_distance * 0.01f,
-			min_distance_to_keep);
-
-	for (int i = 0; i < BIN_COUNT; i++) {
-		const uint16_t bin_distance_cm = _obstacle_map_body_frame.distances[i];
-		// Ignore bins that are below the sensor minimum or contain no measurement.
-		if (bin_distance_cm <= _obstacle_map_body_frame.min_distance || bin_distance_cm == UINT16_MAX) {
-			continue;
-		}
-		// Convert the obstacle bin direction from body frame to local NED.
-		const float bin_angle = wrap_2pi(_vehicle_yaw
-						+ math::radians((float)i * BIN_SIZE + _obstacle_map_body_frame.angle_offset));
-
-		const Vector2f bin_direction{cosf(bin_angle), sinf(bin_angle)};
-		// Only the component of travel toward this obstacle can require braking.
-		const float travel_projection = travel_dir.dot(bin_direction);
-
-		if (travel_projection <= FLT_EPSILON) {
-			continue;
-		}
-		// Project the measured velocity and sensor/controller delay onto the bin.
-		const float obstacle_distance = bin_distance_cm * 0.01f;
-		const float measured_velocity_parallel = math::max(0.f, measured_velocity.dot(bin_direction));
-
-		float delay_distance = measured_velocity_parallel * _param_cp_delay.get();
-
-		const float max_range = _data_maxranges[i] * 0.01f;
-		// Add the measured data age only for an actual in-range obstacle return.
-		if (obstacle_distance < max_range) {
-			const hrt_abstime data_age = now - _data_timestamps[i];
-			delay_distance += measured_velocity_parallel * (data_age * 1e-6f);
-		}
-		// Reserve the required clearance and delay distance before braking.
-			const float stopping_distance = obstacle_distance - effective_min_distance_to_keep - delay_distance;
-		// Compute the maximum velocity that can stop within the remaining distance.
-		const float max_velocity_towards_obstacle = stopping_distance > 0.f
-				? math::trajectory::computeMaxSpeedFromDistance(max_jerk, max_braking_accel, stopping_distance, 0.f)
-				: 0.f;
-		// Convert the bin-direction limit into a limit along the travel direction.
-		const float safe_velocity = max_velocity_towards_obstacle / travel_projection;
-		// Keep the most restrictive obstacle constraint.
-		if (!result.valid || safe_velocity < result.safe_velocity) {
-			result.valid = true;
-			result.critical = stopping_distance <= 0.f;
-			result.safe_velocity = safe_velocity;
-			result.obstacle_distance = obstacle_distance;
-			result.stopping_distance = stopping_distance;
-			result.measured_velocity_parallel = measured_velocity_parallel;
-			result.obstacle_direction = bin_direction;
-			result.braking_required = measured_velocity_parallel > max_velocity_towards_obstacle;
-		}
-	}
-
-	return result;
+	StopLimiterInput in{};
+	in.travel_direction = travel_direction;
+	in.measured_velocity = measured_velocity;
+	in.max_jerk = max_jerk;
+	in.max_braking_accel = max_braking_accel;
+	in.min_distance_to_keep = min_distance_to_keep;
+	in.sensor_delay = _param_cp_delay.get();
+	in.path_half_width = path_half_width;
+	in.vehicle_yaw = _vehicle_yaw;
+	in.now = getTime();
+	in.data_present = _obstacle_data_present;
+	return stop_limiter::calculateSafeVelocity(_obstacle_map_body_frame, in);
 }
+
 void CollisionPrevention::_updateObstacleMap()
 {
 	// add distance sensor data
@@ -212,11 +149,8 @@ void CollisionPrevention::_updateObstacleMap()
 			    (distance_sensor.orientation != distance_sensor_s::ROTATION_UPWARD_FACING)) {
 
 				// update message description
-				_obstacle_map_body_frame.timestamp = math::max(_obstacle_map_body_frame.timestamp, distance_sensor.timestamp);
-				_obstacle_map_body_frame.max_distance = math::max(_obstacle_map_body_frame.max_distance,
-									(uint16_t)(distance_sensor.max_distance * 100.0f));
-				_obstacle_map_body_frame.min_distance = math::min(_obstacle_map_body_frame.min_distance,
-									(uint16_t)(distance_sensor.min_distance * 100.0f));
+				sensor_fusion::mergeHeader(_obstacle_map_body_frame, distance_sensor.timestamp,
+							   (uint16_t)(distance_sensor.min_distance * 100.0f), (uint16_t)(distance_sensor.max_distance * 100.0f));
 
 				_addDistanceSensorData(distance_sensor, _vehicle_attitude);
 			}
@@ -224,17 +158,20 @@ void CollisionPrevention::_updateObstacleMap()
 	}
 
 	// add obstacle distance data
-	if (_sub_obstacle_distance.update()) {
+	// #13: a CollisionPrevention created on a task / mode switch starts with an empty map, and
+	// SubscriptionData already copied the last scan in its constructor, so update() stays false
+	// until the next scan. Use that last scan right away (freshness is checked below).
+	const bool first_update = !_initial_scan_checked;
+	_initial_scan_checked = true;
+
+	if (_sub_obstacle_distance.update() || (first_update && _sub_obstacle_distance.get().timestamp != 0)) {
 		const obstacle_distance_s &obstacle_distance = _sub_obstacle_distance.get();
 
 		// Merge obstacle data only while the message is fresh and has a valid resolution.
 		if (getElapsedTime(&obstacle_distance.timestamp) < RANGE_STREAM_TIMEOUT_US && obstacle_distance.increment > 0.f) {
 			//update message description
-			_obstacle_map_body_frame.timestamp = math::max(_obstacle_map_body_frame.timestamp, obstacle_distance.timestamp);
-			_obstacle_map_body_frame.max_distance = math::max(_obstacle_map_body_frame.max_distance,
-								obstacle_distance.max_distance);
-			_obstacle_map_body_frame.min_distance = math::min(_obstacle_map_body_frame.min_distance,
-								obstacle_distance.min_distance);
+			sensor_fusion::mergeHeader(_obstacle_map_body_frame, obstacle_distance.timestamp,
+						   obstacle_distance.min_distance, obstacle_distance.max_distance);
 			// Do not use an old attitude to rotate a current scan. An invalid or
 			// unaligned attitude is passed as a zero quaternion and handled below.
 			const hrt_abstime attitude_timestamp_delta =
@@ -242,54 +179,35 @@ void CollisionPrevention::_updateObstacleMap()
 				? _vehicle_attitude_timestamp - obstacle_distance.timestamp
 				: obstacle_distance.timestamp - _vehicle_attitude_timestamp;
 			const bool attitude_time_aligned = _vehicle_attitude_timestamp != 0
-					&& attitude_timestamp_delta <= 100_ms;
+							   && attitude_timestamp_delta <= 100_ms;
 			const Quatf attitude_for_projection = attitude_time_aligned ? _vehicle_attitude : Quatf(0.f, 0.f, 0.f, 0.f);
 			_addObstacleSensorData(obstacle_distance, _vehicle_yaw, attitude_for_projection);
 		}
 	}
 
-	// Publish the fused map after all sensor sources have been merged.
-	_obstacle_distance_fused_pub.publish(_obstacle_map_body_frame);
+	// Publish the fused map after all sensor sources have been merged (nothing merged yet: skip).
+	if (_obstacle_map_body_frame.timestamp == 0) {
+		return;
+	}
+
+	obstacle_distance_s fused{};
+	fused.timestamp = _obstacle_map_body_frame.timestamp;
+	fused.frame = _obstacle_map_body_frame.frame;
+	fused.increment = _obstacle_map_body_frame.increment;
+	fused.angle_offset = _obstacle_map_body_frame.angle_offset;
+	fused.min_distance = _obstacle_map_body_frame.min_distance;
+	fused.max_distance = _obstacle_map_body_frame.max_distance;
+	memcpy(fused.distances, _obstacle_map_body_frame.distances, sizeof(fused.distances));
+	_obstacle_distance_fused_pub.publish(fused);
 }
 
 void CollisionPrevention::_updateObstacleData()
 {
-	_obstacle_data_present = false;
-	_closest_dist = UINT16_MAX;
-	_closest_dist_dir.setZero();
-
-	const float cp_range_cm = math::constrain(_param_cp_range.get(), 3.f, 30.f) * 100.f;
-
-	for (int i = 0; i < BIN_COUNT; i++) {
-		// if the data is stale, reset the bin
-		if (getTime() - _data_timestamps[i] > RANGE_STREAM_TIMEOUT_US) {
-			_obstacle_map_body_frame.distances[i] = UINT16_MAX;
-		}
-
-		// CP_RANGE: a real return beyond the considered range is treated as free space
-		// (same encoding as "no return": distance >= the sensor max range of the bin).
-		if (_obstacle_map_body_frame.distances[i] != UINT16_MAX
-		    && _obstacle_map_body_frame.distances[i] > cp_range_cm
-		    && _obstacle_map_body_frame.distances[i] < _data_maxranges[i]) {
-			_obstacle_map_body_frame.distances[i] = _data_maxranges[i];
-		}
-
-		float angle = wrap_2pi(_vehicle_yaw + math::radians((float)i * BIN_SIZE +
-				       _obstacle_map_body_frame.angle_offset));
-		const Vector2f bin_direction = {cosf(angle), sinf(angle)};
-		const uint16_t bin_distance = _obstacle_map_body_frame.distances[i];
-
-		// check if there is avaliable data and the data of the map is not stale
-		if (bin_distance < UINT16_MAX
-		    && (getTime() - _obstacle_map_body_frame.timestamp) < RANGE_STREAM_TIMEOUT_US) {
-			_obstacle_data_present = true;
-		}
-
-		if (bin_distance * 0.01f < _closest_dist) {
-			_closest_dist = bin_distance * 0.01f;
-			_closest_dist_dir = bin_direction;
-		}
-	}
+	const ObstacleSummary summary = sensor_fusion::refresh(_obstacle_map_body_frame, getTime(), _param_cp_range.get(),
+					_vehicle_yaw);
+	_obstacle_data_present = summary.data_present;
+	_closest_dist = summary.closest_distance;
+	_closest_dist_dir = summary.closest_direction;
 }
 
 void CollisionPrevention::_calculateConstrainedSetpoint(Vector2f &setpoint_accel, const Vector2f &setpoint_vel)
@@ -317,6 +235,11 @@ void CollisionPrevention::_calculateConstrainedSetpoint(Vector2f &setpoint_accel
 			constr_accel_setpoint = _constrainAccelerationSetpoint(setpoint_length);
 		}
 
+		// #9 / M3: no usable bin leaves vel_comp_accel at INFINITY with a zero direction (inf * 0 = NaN)
+		if (!PX4_ISFINITE(vel_comp_accel)) {
+			vel_comp_accel = 0.f;
+		}
+
 		setpoint_accel = constr_accel_setpoint + vel_comp_accel * vel_comp_accel_dir;
 
 	} else if (!_obstacle_data_present) {
@@ -329,6 +252,7 @@ void CollisionPrevention::_calculateConstrainedSetpoint(Vector2f &setpoint_accel
 			    getElapsedTime(&_time_activated) > TIMEOUT_HOLD_US) {
 				_publishVehicleCmdDoLoiter();
 			}
+
 // add a warning to the log and event system, but only once per second
 			PX4_WARN("No obstacle data, not moving...");
 			mavlink_log_critical(&_mavlink_log_pub, "Collision Prevention: no distance sensor data!\t");
@@ -337,240 +261,48 @@ void CollisionPrevention::_calculateConstrainedSetpoint(Vector2f &setpoint_accel
 	}
 }
 
-// TODO: This gives false output if the offset is not a multiple of the resolution.
 void CollisionPrevention::_addObstacleSensorData(const obstacle_distance_s &obstacle, const float vehicle_yaw,
 		const Quatf &vehicle_attitude)
 {
+	ObstacleScan scan{};
+	scan.timestamp = obstacle.timestamp;
+	scan.frame = obstacle.frame;
+	scan.increment = obstacle.increment;
+	scan.angle_offset = obstacle.angle_offset;
+	scan.min_distance = obstacle.min_distance;
+	scan.max_distance = obstacle.max_distance;
+	memcpy(scan.distances, obstacle.distances, sizeof(scan.distances));
 
-	float vehicle_orientation_deg = math::degrees(vehicle_yaw);
+	_reportScanResult(sensor_fusion::addObstacleScan(_obstacle_map_body_frame, scan, vehicle_yaw, vehicle_attitude),
+			  obstacle.frame);
+}
 
+void CollisionPrevention::_reportScanResult(ScanResult result, uint8_t frame)
+{
+	switch (result) {
+	case ScanResult::Ok:
+		break;
 
-	if (obstacle.frame == obstacle.MAV_FRAME_GLOBAL || obstacle.frame == obstacle.MAV_FRAME_LOCAL_NED) {
-		// Obstacle message arrives in local_origin frame (north aligned)
-		// corresponding data index (convert to world frame and shift by msg offset)
-		for (int i = 0; i < BIN_COUNT; i++) {
-			for (int j = 0; (j < 360 / obstacle.increment) && (j < BIN_COUNT); j++) {
-				float bin_lower_angle = ObstacleMath::get_lower_bound_angle(i, _obstacle_map_body_frame.increment,
-							_obstacle_map_body_frame.angle_offset);
-				float bin_upper_angle = ObstacleMath::get_lower_bound_angle(i + 1, _obstacle_map_body_frame.increment,
-							_obstacle_map_body_frame.angle_offset);
-				float msg_lower_angle = ObstacleMath::get_lower_bound_angle(j, obstacle.increment,
-							obstacle.angle_offset - vehicle_orientation_deg);
-				float msg_upper_angle = ObstacleMath::get_lower_bound_angle(j + 1, obstacle.increment,
-							obstacle.angle_offset - vehicle_orientation_deg);
+	case ScanResult::InvalidResolution:
+		mavlink_log_critical(&_mavlink_log_pub, "Obstacle BODY_FRD resolution invalid\t");
+		break;
 
-				// if a bin stretches over the 0/360 degree line, adjust the angles
-				if (bin_lower_angle > bin_upper_angle) {
-					bin_lower_angle -= 360;
-				}
+	case ScanResult::UnsupportedResolution:
+		mavlink_log_critical(&_mavlink_log_pub, "Obstacle BODY_FRD resolution unsupported\t");
+		break;
 
-				if (msg_lower_angle > msg_upper_angle) {
-					msg_lower_angle -= 360;
-				}
-
-				// Check for overlaps.
-				if ((msg_lower_angle > bin_lower_angle && msg_lower_angle < bin_upper_angle) ||
-				    (msg_upper_angle > bin_lower_angle && msg_upper_angle < bin_upper_angle) ||
-				    (msg_lower_angle <= bin_lower_angle && msg_upper_angle >= bin_upper_angle) ||
-				    (msg_lower_angle >= bin_lower_angle && msg_upper_angle <= bin_upper_angle)) {
-					if (obstacle.distances[j] != UINT16_MAX) {
-						if (_enterData(i, obstacle.max_distance * 0.01f, obstacle.distances[j] * 0.01f)) {
-							_obstacle_map_body_frame.distances[i] = obstacle.distances[j];
-							_data_timestamps[i] = _obstacle_map_body_frame.timestamp;
-							_data_maxranges[i] = obstacle.max_distance;
-							_data_fov[i] = 1;
-						}
-					}
-				}
-
-			}
-		}
-
-	} else if (obstacle.frame == obstacle.MAV_FRAME_BODY_FRD) {
-		// Obstacle message arrives in BODY_FRD. Project each sector boundary with
-		// the full attitude, then preserve every overlapping map sector.
-		if (!PX4_ISFINITE(obstacle.increment) || obstacle.increment <= FLT_EPSILON) {
-			mavlink_log_critical(&_mavlink_log_pub, "Obstacle BODY_FRD resolution invalid\t");
-			return;
-		}
-
-		const float source_bin_count_float = 360.f / obstacle.increment;
-		const int source_bin_count = static_cast<int>(roundf(source_bin_count_float));
-		const int source_distance_count = sizeof(obstacle.distances) / sizeof(obstacle.distances[0]);
-
-		if (source_bin_count < 1 || source_bin_count > source_distance_count
-		    || fabsf(source_bin_count_float - static_cast<float>(source_bin_count)) > 1e-3f) {
-			mavlink_log_critical(&_mavlink_log_pub, "Obstacle BODY_FRD resolution unsupported\t");
-			return;
-		}
-
-		uint16_t projected_distances[BIN_COUNT] {};
-		bool projected_data[BIN_COUNT] {};
-
-		// Multiple raw rays can overlap one fused bin after tilt projection.
-		// Keep the closest reading from this message before applying the
-		// cross-sensor priority rules in _enterData().
-		auto add_projected_candidate = [&](const int map_index, const uint16_t distance) {
-			if (!projected_data[map_index]) {
-				projected_distances[map_index] = distance;
-				projected_data[map_index] = true;
-				return;
-			}
-
-			const bool current_is_clear = projected_distances[map_index] >= obstacle.max_distance;
-			const bool candidate_is_clear = distance >= obstacle.max_distance;
-
-			if (!candidate_is_clear || current_is_clear) {
-				projected_distances[map_index] = math::min(projected_distances[map_index], distance);
-			}
-		};
-
-		auto intervals_overlap = [](const float first_lower, const float first_upper,
-								const float second_lower, const float second_upper) {
-				auto linear_overlap = [](const float lower_a, const float upper_a,
-								 const float lower_b, const float upper_b) {
-					constexpr float angle_overlap_epsilon = 1e-3f;
-					return lower_a < upper_b - angle_overlap_epsilon
-					       && upper_a > lower_b + angle_overlap_epsilon;
-				};
-
-				if (first_lower <= first_upper) {
-					if (second_lower <= second_upper) {
-						return linear_overlap(first_lower, first_upper, second_lower, second_upper);
-					}
-
-					return linear_overlap(first_lower, first_upper, second_lower, 360.f)
-					       || linear_overlap(first_lower, first_upper, 0.f, second_upper);
-				}
-
-				if (second_lower <= second_upper) {
-					return linear_overlap(first_lower, 360.f, second_lower, second_upper)
-					       || linear_overlap(0.f, first_upper, second_lower, second_upper);
-				}
-
-				return linear_overlap(first_lower, 360.f, second_lower, 360.f)
-				       || linear_overlap(first_lower, 360.f, 0.f, second_upper)
-				       || linear_overlap(0.f, first_upper, second_lower, 360.f)
-				       || linear_overlap(0.f, first_upper, 0.f, second_upper);
-			};
-
-		for (int j = 0; j < source_bin_count; j++) {
-			if (obstacle.distances[j] == UINT16_MAX) {
-				continue;
-			}
-
-			const float ray_center_angle_body = math::radians(obstacle.angle_offset + j * obstacle.increment);
-			const float ray_lower_angle_body = math::radians(
-				obstacle.angle_offset + j * obstacle.increment - obstacle.increment * 0.5f);
-			const float ray_upper_angle_body = math::radians(
-				obstacle.angle_offset + j * obstacle.increment + obstacle.increment * 0.5f);
-			float horizontal_center_angle_body = 0.f;
-			float horizontal_lower_angle_body = 0.f;
-			float horizontal_upper_angle_body = 0.f;
-			float horizontal_scale = 1.f;
-			float horizontal_lower_scale = 1.f;
-			float horizontal_upper_scale = 1.f;
-
-			const bool projection_valid =
-				ObstacleMath::project_ray_on_horizontal_plane(ray_center_angle_body, vehicle_attitude, vehicle_yaw,
-						horizontal_center_angle_body, horizontal_scale)
-				&& ObstacleMath::project_ray_on_horizontal_plane(ray_lower_angle_body, vehicle_attitude, vehicle_yaw,
-						 horizontal_lower_angle_body, horizontal_lower_scale)
-				&& ObstacleMath::project_ray_on_horizontal_plane(ray_upper_angle_body, vehicle_attitude, vehicle_yaw,
-						 horizontal_upper_angle_body, horizontal_upper_scale);
-
-			const bool in_range_reading = obstacle.distances[j] > obstacle.min_distance
-					&& obstacle.distances[j] < obstacle.max_distance;
-
-			if (!projection_valid) {
-				// Preserve zero and out-of-range sentinel readings even when the
-				// attitude cannot define a horizontal projection. In-range data is
-				// skipped because its horizontal distance would be unreliable.
-				if (in_range_reading) {
-					continue;
-				}
-
-				horizontal_lower_angle_body = matrix::wrap_pi(ray_lower_angle_body);
-				horizontal_upper_angle_body = matrix::wrap_pi(ray_upper_angle_body);
-				horizontal_scale = 1.f;
-			}
-
-			float msg_lower_angle = ObstacleMath::wrap_360(
-				math::degrees(horizontal_lower_angle_body) - _obstacle_map_body_frame.angle_offset);
-			float msg_upper_angle = ObstacleMath::wrap_360(
-				math::degrees(horizontal_upper_angle_body) - _obstacle_map_body_frame.angle_offset);
-			uint16_t corrected_distance = obstacle.distances[j];
-
-			// Preserve zero and out-of-range semantics. Only finite in-range
-			// returns represent a slant range that needs projection.
-			if (obstacle.distances[j] > obstacle.min_distance
-			    && obstacle.distances[j] < obstacle.max_distance) {
-				const float conservative_horizontal_scale = math::min(horizontal_scale,
-						math::min(horizontal_lower_scale, horizontal_upper_scale));
-				corrected_distance = static_cast<uint16_t>(roundf(
-						obstacle.distances[j] * conservative_horizontal_scale));
-			}
-
-			for (int i = 0; i < BIN_COUNT; i++) {
-				float bin_lower_angle = ObstacleMath::get_lower_bound_angle(i, _obstacle_map_body_frame.increment,
-							_obstacle_map_body_frame.angle_offset);
-				float bin_upper_angle = ObstacleMath::get_lower_bound_angle(i + 1, _obstacle_map_body_frame.increment,
-							_obstacle_map_body_frame.angle_offset);
-
-				if (intervals_overlap(msg_lower_angle, msg_upper_angle, bin_lower_angle, bin_upper_angle)) {
-					add_projected_candidate(i, corrected_distance);
-				}
-			}
-		}
-
-		for (int i = 0; i < BIN_COUNT; i++) {
-			if (projected_data[i]
-			    && _enterData(i, obstacle.max_distance * 0.01f, projected_distances[i] * 0.01f)) {
-				_obstacle_map_body_frame.distances[i] = projected_distances[i];
-				_data_timestamps[i] = _obstacle_map_body_frame.timestamp;
-				_data_maxranges[i] = obstacle.max_distance;
-				_data_fov[i] = 1;
-			}
-		}
-
-	} else {
-		mavlink_log_critical(&_mavlink_log_pub, "Obstacle message received in unsupported frame %i\t",
-				     obstacle.frame);
+	case ScanResult::UnsupportedFrame:
+		mavlink_log_critical(&_mavlink_log_pub, "Obstacle message received in unsupported frame %i\t", frame);
 		events::send<uint8_t>(events::ID("col_prev_unsup_frame"), events::Log::Error,
-				      "Obstacle message received in unsupported frame {1}", obstacle.frame);
+				      "Obstacle message received in unsupported frame {1}", frame);
+		break;
 	}
 }
 
 bool
 CollisionPrevention::_enterData(int map_index, float sensor_range, float sensor_reading)
 {
-	//use data from this sensor if:
-	//1. this sensor data is in range, the bin contains already valid data and this data is coming from the same or less range sensor
-	//2. this sensor data is in range, and the last reading was out of range
-	//3. this sensor data is out of range, the last reading was as well and this is the sensor with longest range
-	//4. this sensor data is out of range, the last reading was valid and coming from the same sensor
-
-	uint16_t sensor_range_cm = static_cast<uint16_t>(100.0f * sensor_range + 0.5f); //convert to cm
-
-	if (sensor_reading < sensor_range) {
-		if ((_obstacle_map_body_frame.distances[map_index] < _data_maxranges[map_index]
-		     && sensor_range_cm <= _data_maxranges[map_index])
-		    || _obstacle_map_body_frame.distances[map_index] >= _data_maxranges[map_index]) {
-
-			return true;
-		}
-
-	} else {
-		if ((_obstacle_map_body_frame.distances[map_index] >= _data_maxranges[map_index]
-		     && sensor_range_cm >= _data_maxranges[map_index])
-		    || (_obstacle_map_body_frame.distances[map_index] < _data_maxranges[map_index]
-			&& sensor_range_cm == _data_maxranges[map_index])) {
-
-			return true;
-		}
-	}
-
-	return false;
+	return sensor_fusion::enterData(_obstacle_map_body_frame, map_index, sensor_range, sensor_reading);
 }
 
 bool
@@ -581,7 +313,7 @@ CollisionPrevention::_checkSetpointDirectionFeasability()
 	for (int i = 0; i < BIN_COUNT; i++) {
 		// check if our setpoint is either pointing in a direction where data exists, or if not, wether we are allowed to go where there is no data
 		if ((_obstacle_map_body_frame.distances[i] == UINT16_MAX && i == _setpoint_index) && (!_param_cp_go_no_data.get()
-				|| (_param_cp_go_no_data.get() && _data_fov[i]))) {
+				|| (_param_cp_go_no_data.get() && _obstacle_map_body_frame.data_fov[i]))) {
 			setpoint_feasible =  false;
 
 		}
@@ -605,41 +337,16 @@ CollisionPrevention::_transformSetpoint(const Vector2f &setpoint)
 void
 CollisionPrevention::_addDistanceSensorData(distance_sensor_s &distance_sensor, const Quatf &vehicle_attitude)
 {
-	// clamp at maximum sensor range
-	float distance_reading = math::min(distance_sensor.current_distance, distance_sensor.max_distance);
-
-	// negative values indicate out of range but valid measurements.
-	if (fabsf(distance_sensor.current_distance - -1.f) < FLT_EPSILON && distance_sensor.signal_quality == 0) {
-		distance_reading = distance_sensor.max_distance;
-	}
-
-	// discard values below min range
-	if (distance_reading > distance_sensor.min_distance) {
-		float sensor_yaw_body_rad = ObstacleMath::sensor_orientation_to_yaw_offset(static_cast<ObstacleMath::SensorOrientation>
-					    (distance_sensor.orientation), distance_sensor.q);
-		float sensor_yaw_body_deg = math::degrees(wrap_2pi(sensor_yaw_body_rad));
-
-		// calculate the field of view boundary bin indices
-		int lower_bound = (int)round((sensor_yaw_body_deg  - math::degrees(distance_sensor.h_fov / 2.0f)) / BIN_SIZE);
-		int upper_bound = (int)round((sensor_yaw_body_deg  + math::degrees(distance_sensor.h_fov / 2.0f)) / BIN_SIZE);
-
-		if (distance_reading < distance_sensor.max_distance) {
-			ObstacleMath::project_distance_on_horizontal_plane(distance_reading, sensor_yaw_body_rad, vehicle_attitude);
-		}
-
-		uint16_t sensor_range = static_cast<uint16_t>(100.0f * distance_sensor.max_distance + 0.5f); // convert to cm
-
-		for (int bin = lower_bound; bin <= upper_bound; ++bin) {
-			int wrapped_bin = ObstacleMath::wrap_bin(bin, BIN_COUNT);
-
-			if (_enterData(wrapped_bin, distance_sensor.max_distance, distance_reading)) {
-				_obstacle_map_body_frame.distances[wrapped_bin] = static_cast<uint16_t>(100.0f * distance_reading + 0.5f);
-				_data_timestamps[wrapped_bin] = _obstacle_map_body_frame.timestamp;
-				_data_maxranges[wrapped_bin] = sensor_range;
-				_data_fov[wrapped_bin] = 1;
-			}
-		}
-	}
+	RangeReading reading{};
+	reading.timestamp = distance_sensor.timestamp;
+	reading.current_distance = distance_sensor.current_distance;
+	reading.min_distance = distance_sensor.min_distance;
+	reading.max_distance = distance_sensor.max_distance;
+	reading.h_fov = distance_sensor.h_fov;
+	memcpy(reading.q, distance_sensor.q, sizeof(reading.q));
+	reading.orientation = distance_sensor.orientation;
+	reading.signal_quality = distance_sensor.signal_quality;
+	sensor_fusion::addRangeReading(_obstacle_map_body_frame, reading, vehicle_attitude);
 }
 
 void
@@ -747,7 +454,7 @@ void CollisionPrevention::_getVelocityCompensationAcceleration(const float vehic
 		const hrt_abstime now, float &vel_comp_accel, Vector2f &vel_comp_accel_dir)
 {
 	for (int i = 0; i < BIN_COUNT; i++) {
-		const float max_range = _data_maxranges[i] * 0.01f;
+		const float max_range = _obstacle_map_body_frame.data_maxranges[i] * 0.01f;
 
 		// get the vector pointing into the direction of current bin
 		float bin_angle = wrap_2pi(vehicle_yaw_angle_rad
@@ -765,7 +472,7 @@ void CollisionPrevention::_getVelocityCompensationAcceleration(const float vehic
 			const float curr_vel_parallel = math::max(0.f, setpoint_vel.dot(bin_direction));
 			float delay_distance = curr_vel_parallel * _param_cp_delay.get();
 
-			const hrt_abstime data_age = now - _data_timestamps[i];
+			const hrt_abstime data_age = now - _obstacle_map_body_frame.data_timestamps[i];
 
 			if (distance < max_range) {
 				delay_distance += curr_vel_parallel * (data_age * 1e-6f);

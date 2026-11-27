@@ -44,7 +44,7 @@ PHASES = ["GROUND", "LOW", "AIR"]  # landed | not landed but < 0.5 m (takeoff / 
 
 PARAMETER_NAMES = (
     "CP_DIST", "CP_DELAY", "CP_GUIDE_ANG", "CP_GO_NO_DATA",
-    "CP_AUTO_EN", "CP_AUTO_DIST", "CP_MAX_ANGLE", "CP_BRAKE_ANGLE", "CP_STOP_VEL",
+    "CP_AUTO_EN", "CP_PATH_W", "CP_MAX_ANGLE", "CP_BRAKE_ANGLE", "CP_STOP_VEL",
     "SIM_GZ_LIDAR_F",
     "MPC_XY_CRUISE", "MPC_XY_VEL_MAX", "MPC_ACC_HOR", "MPC_JERK_AUTO", "MPC_TILTMAX_AIR", "MPC_POS_MODE",
 )
@@ -55,7 +55,12 @@ NAV_STATE_LABELS = {
 }
 
 # collision_stop_status.state (msg/CollisionStopStatus.msg)
-CP_STATES = ["INACTIVE", "NO_DATA", "NO_DIRECTION", "CLEAR", "CLEAR_LATCHED", "LIMITING", "BRAKING", "CRITICAL"]
+# collision_stop_status STATE_*: logs from 26/11/2026 (stop in Mission, no Hold) carry stop_count
+CP_STATES_STOP = ["INACTIVE", "NO_DATA", "NO_DIRECTION", "CLEAR", "STOPPED", "LIMITING", "BRAKING", "BLOCKED",
+                  "UNKNOWN_AHEAD"]
+CP_STATES_HOLD = ["INACTIVE", "NO_DATA", "NO_DIRECTION", "CLEAR", "CLEAR_LATCHED", "LIMITING", "BRAKING", "CRITICAL"]
+CP_STATES = list(CP_STATES_STOP)
+STOP_REASONS = ["NONE", "OBSTACLE", "NO_DATA", "UNKNOWN_AHEAD"]
 CP_INACTIVE_REASONS = ["NONE", "PARAM", "WAYPOINT_TYPE", "NAV_STATE"]
 HOLD_STATES = ["NONE", "PENDING", "ACCEPTED", "FAILED"]
 ST_NO_DATA, ST_NO_DIRECTION, ST_CLEAR, ST_CLEAR_LATCHED, ST_LIMITING, ST_BRAKING, ST_CRITICAL = 1, 2, 3, 4, 5, 6, 7
@@ -399,7 +404,8 @@ CP_FLOAT_FIELDS = ("safe_velocity", "obstacle_distance", "stopping_distance", "m
                    "closest_distance", "velocity_xy", "cruise_speed_limit", "max_velocity_limit",
                    "max_accel_xy", "normal_accel_xy", "brake_accel_xy", "no_data_duration", "clear_duration")
 CP_FLAG_FIELDS = ("obstacle_data_present", "safe_velocity_valid", "braking_required", "critical",
-                  "force_zero_velocity", "stop_confirmed", "braking_latched", "hold_requested")
+                  "force_zero_velocity", "stop_confirmed", "braking_latched", "hold_requested",
+                  "stopped", "unknown_ahead")
 
 
 def cp_status_arrays(dataset: Any | None) -> dict[str, np.ndarray] | None:
@@ -407,7 +413,8 @@ def cp_status_arrays(dataset: Any | None) -> dict[str, np.ndarray] | None:
     if timestamp is None:
         return None
     out = {"timestamp": timestamp}
-    for name in ("state", "inactive_reason", "nav_state", "posctl_request_count", "hold_request_count",
+    CP_STATES[:] = CP_STATES_STOP if field_for(dataset, "stop_count") is not None else CP_STATES_HOLD
+    for name in ("stop_count", "stop_reason", "state", "inactive_reason", "nav_state", "posctl_request_count", "hold_request_count",
                  "hold_request_state", "hold_request_attempts", "hold_ack_result") + CP_FLAG_FIELDS:
         values = field_for(dataset, name)
         out[name] = values.astype(np.int64) if values is not None else np.zeros(len(timestamp), dtype=np.int64)
@@ -513,6 +520,15 @@ def cp_status_events(cp: dict[str, np.ndarray] | None, raw_gaps: list[tuple[floa
             events.append(event(rel(i), "info" if hold[i] == 2 else "critical", "P3", "hold_request",
                                 f"Hold request {HOLD_STATES[hold[i]]} after {int(cp['hold_request_attempts'][i])} attempt(s), "
                                 f"last ack {ACK_RESULTS.get(ack, 'none' if ack == 255 else ack)}"))
+
+    stopped = cp["stopped"].astype(bool)
+    for begin, end in intervals(stopped):
+        reason = int(cp["stop_reason"][begin])
+        resumed = end < len(ts) - 1 and cp["nav_state"][end + 1] == cp["nav_state"][begin]
+        events.append(event(rel(begin), "warning", "P3", "cp_stop",
+                            f"CP stop in Mission ({STOP_REASONS[reason] if reason < len(STOP_REASONS) else reason}), "
+                            f"closest {cp['closest_distance'][begin]:.2f} m"
+                            f"{'; mission continued' if resumed else ''}", rel(end) - rel(begin)))
 
     for name, label in (("posctl_request_count", "POSCTL"), ("hold_request_count", "Hold")):
         counts = cp[name]

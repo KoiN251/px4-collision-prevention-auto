@@ -79,7 +79,7 @@ void project_distance_on_horizontal_plane(float &distance, const float yaw, cons
  * @return true if the projected ray is valid and has a horizontal component
  */
 bool project_ray_on_horizontal_plane(float ray_angle_body, const matrix::Quatf &q_world_vehicle,
-					     float vehicle_yaw, float &horizontal_angle_body, float &horizontal_scale);
+				     float vehicle_yaw, float &horizontal_angle_body, float &horizontal_scale);
 
 /**
  * Returns bin index at a given angle from the 0th bin
