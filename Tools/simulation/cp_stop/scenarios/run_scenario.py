@@ -17,6 +17,13 @@ Coordinates below are Gazebo ENU metres (x = East, y = North) relative to the sp
   M10 path 1.1 m beside single_block                       -> pass or stop (A16: corridor edge +/-0.1-0.3 m)
   M11 = M1, single_block removed 5 s after the stop        -> mission continues CP_RESUME_T later
   M12 waypoint 2.6 m before single_block, then sideways   -> no stop, mission completes
+  M13 = M1, front +/-30 deg sectors unknown for 3 s (SIM_GZ_LIDAR_F 2) -> "blind ahead" stop (A13),
+      continues CP_RESUME_T later, then stops at the block
+  M14 = M1 with a 1.5 m sensor minimum range (SIM_GZ_LIDAR_MIN), then single_block approaches the
+      stopped vehicle at ~0.3 m/s to 1.2 m (inside the minimum range: bins = 0) -> stays, no move towards it
+  M15 single_block appears --appear-dist ahead while cruising (sudden obstacle) -> emergency stop, no contact
+  M16 = M1 with a constant crosswind force (--wind-force N towards north, ApplyLinkWrench) -> A12
+  M17 = M5 (along side_wall at 1.5 m) with the crosswind pushing towards the wall -> no stop, no contact
 
 A stop is detected from the CP STATUSTEXT ("Collision Prevention: stopped, ..."), a resume from "path clear".
 
@@ -51,6 +58,11 @@ MISSIONS = {
     # near an obstacle must not stop the mission
     "M12": [(20.9, 0), (20.9, -12)],
     "M10": [(0, 2.6), (45, 2.6)],
+    "M13": [(45, 0)],
+    "M14": [(45, 0)],
+    "M15": [(45, 0)],
+    "M16": [(45, 0)],
+    "M17": [(40, 30), (85, 30)],
 }
 
 F32 = mavutil.mavlink.MAV_PARAM_TYPE_REAL32
@@ -133,6 +145,22 @@ def move_model(name: str, x: float, y: float, z: float, world: str = "cp_obstacl
                    check=False, capture_output=True)
 
 
+BLOCK_HALF = 1.5  # single_block is 3 x 3 m
+BLOCK_HOME = (25, 0, 10)
+VEHICLE_LINK = "x500_lidar_2d_360_0::base_link"
+
+
+def set_wind(force_n: float, world: str = "cp_obstacle_course"):
+    """Constant force on the vehicle base link towards north (+y ENU) to emulate a crosswind; 0 clears it."""
+    if force_n == 0:
+        subprocess.run(["gz", "topic", "-t", f"/world/{world}/wrench/clear", "-m", "gz.msgs.Entity",
+                        "-p", f'name: "{VEHICLE_LINK}", type: LINK'], check=False, capture_output=True)
+        return
+    subprocess.run(["gz", "topic", "-t", f"/world/{world}/wrench/persistent", "-m", "gz.msgs.EntityWrench",
+                    "-p", f'entity: {{name: "{VEHICLE_LINK}", type: LINK}}, wrench: {{force: {{x: 0, y: {force_n}, z: 0}}}}'],
+                   check=False, capture_output=True)
+
+
 def upload_mission(v: Vehicle, home_lat: float, home_lon: float, waypoints_enu, alt: float):
     def to_geo(e, n):
         lat = home_lat + n / 111320.0
@@ -169,6 +197,9 @@ def main():
     parser.add_argument("--cp-dist", type=float, default=2.0)
     parser.add_argument("--cp-range", type=float, default=10.0)
     parser.add_argument("--cp-brake-angle", type=float, default=None, help="CP_BRAKE_ANGLE for the test [deg]")
+    parser.add_argument("--appear-dist", type=float, default=6.0, help="M15: block face distance ahead when it appears [m]")
+    parser.add_argument("--wind-force", type=float, default=2.0, help="M16/M17: crosswind force [N]")
+    parser.add_argument("--lidar-min", type=float, default=1.5, help="M14: emulated sensor minimum range [m]")
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--url", default="udpin:0.0.0.0:14540")
     args = parser.parse_args()
@@ -177,7 +208,8 @@ def main():
     print(f"[{args.mission}] connected, alt {args.alt} m, speed {args.speed} m/s", flush=True)
 
     test_params = {"CP_DIST": (args.cp_dist, F32), "CP_RANGE": (args.cp_range, F32), "MPC_XY_CRUISE": (args.speed, F32),
-                   "CP_AUTO_EN": (1, I32), "SIM_GZ_LIDAR_F": (0, I32)}
+                   "CP_AUTO_EN": (1, I32), "SIM_GZ_LIDAR_F": (0, I32),
+                   "SIM_GZ_LIDAR_MIN": (args.lidar_min if args.mission == "M14" else 0.0, F32)}
     if args.cp_brake_angle is not None:
         test_params["CP_BRAKE_ANGLE"] = (args.cp_brake_angle, F32)
     saved = {name: (v.get_param(name), kind) for name, (_, kind) in test_params.items()}
@@ -194,6 +226,10 @@ def main():
         if home is None:
             raise RuntimeError("no home position")
         count = upload_mission(v, home.latitude / 1e7, home.longitude / 1e7, MISSIONS[args.mission], args.alt)
+        block_face = BLOCK_HOME[0] - BLOCK_HALF  # E of the single_block face (lane A)
+        if args.mission == "M15":
+            move_model("single_block", 25, 200, 10)
+            block_face = math.inf
 
         for _ in range(15):
             v.command(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
@@ -212,6 +248,9 @@ def main():
         last_stop_text = ""
         block_removed = False
         lidar_off_at = None
+        approach = None  # M14: block approach state
+        wind_on = False
+        min_clear = math.inf
         last_print = 0.0
         log_seen = len(v.log)
         while time.time() - start < args.timeout:
@@ -221,6 +260,21 @@ def main():
             if t - last_print > 2:
                 last_print = t
                 print(f"  t={t:5.1f} E={e:6.1f} N={n:6.1f} up={up:4.1f} mode={v.mode}", flush=True)
+
+            if args.mission in ("M1", "M2", "M7", "M8", "M13", "M14", "M15", "M16"):
+                min_clear = min(min_clear, block_face - e)
+
+            if args.mission in ("M16", "M17") and not wind_on and up > args.alt - 1:
+                set_wind(args.wind_force)
+                wind_on = True
+                print(f"  wind {args.wind_force} N towards north ON at t={t:.1f}", flush=True)
+
+            if args.mission == "M15" and block_face == math.inf and e > 10 and up > args.alt - 1:
+                block_face = e + args.appear_dist
+                move_model("single_block", block_face + BLOCK_HALF, 0, 10)
+                v.pump(0.05)
+                print(f"  single_block appears at t={t:.1f}: face {block_face - v.pos[0]:.2f} m ahead after the move "
+                      f"(requested {args.appear_dist:.1f} m at E={e:.2f})", flush=True)
 
             for text in v.log[log_seen:]:
                 if "Collision Prevention: stopped" in text:
@@ -238,10 +292,10 @@ def main():
                 print(f"  unexpected Hold at t={t:.1f}", flush=True)
                 break
 
-            if args.mission == "M7" and lidar_off_at is None and e > 8 and up > args.alt - 1:
-                v.set_param("SIM_GZ_LIDAR_F", 1, I32)
+            if args.mission in ("M7", "M13") and lidar_off_at is None and e > 8 and up > args.alt - 1:
+                v.set_param("SIM_GZ_LIDAR_F", 1 if args.mission == "M7" else 2, I32)
                 lidar_off_at = t
-                print(f"  LiDAR OFF at t={t:.1f}", flush=True)
+                print(f"  LiDAR {'OFF' if args.mission == 'M7' else 'front unknown'} at t={t:.1f}", flush=True)
             if lidar_off_at is not None and t - lidar_off_at > 3 and lidar_off_at > 0:
                 v.set_param("SIM_GZ_LIDAR_F", 0, I32)
                 lidar_off_at = -1
@@ -252,10 +306,29 @@ def main():
                 block_removed = True
                 print(f"  single_block removed at t={t:.1f}", flush=True)
 
+            if args.mission == "M14" and stop_seen_at is not None and "obstacle" in last_stop_text:
+                if approach is None and t - stop_seen_at > 3:
+                    approach = {"next": t, "start_e": e, "close_at": None}
+                    print(f"  single_block approaches from face {block_face - e:.2f} m at t={t:.1f}", flush=True)
+                if approach is not None and approach["close_at"] is None and t >= approach["next"]:
+                    if block_face - e > 1.2 + 0.07:
+                        block_face -= 0.06  # 0.06 m per 0.2 s step = 0.3 m/s
+                        move_model("single_block", block_face + BLOCK_HALF, 0, 10)
+                        approach["next"] = t + 0.2
+                    else:
+                        approach["close_at"] = t
+                        print(f"  single_block face at {block_face - e:.2f} m from the vehicle at t={t:.1f}", flush=True)
+                if approach is not None and approach["close_at"] is not None and t - approach["close_at"] > 6:
+                    print(f"  6 s with the block close: vehicle moved {e - approach['start_e']:+.2f} m E "
+                          f"(towards the block > 0), face {block_face - e:.2f} m", flush=True)
+                    break
+
             if stop_seen_at is not None:
-                if args.mission == "M11":
+                if args.mission == "M14":
+                    wait = math.inf  # ends 6 s after the block is close (above)
+                elif args.mission == "M11":
                     wait = math.inf  # block removed after 5 s: expect the resume and the end of the mission
-                elif args.mission == "M7":
+                elif args.mission in ("M7", "M13"):
                     wait = 4 if "obstacle" in last_stop_text else math.inf  # NO_DATA stop must resume
                 else:
                     wait = 10 if args.mission == "M8" else 4
@@ -272,13 +345,17 @@ def main():
         e, n, up = v.pos
         print(f"[{args.mission}] end position E={e:.2f} N={n:.2f} up={up:.1f} stops {stops} resumes {resumes}",
               flush=True)
+        if min_clear < math.inf:
+            print(f"[{args.mission}] min clearance to single_block face (live, vehicle centre) {min_clear:.2f} m", flush=True)
         v.command(mavutil.mavlink.MAV_CMD_NAV_LAND)
         deadline = time.time() + 30
         while time.time() < deadline and v.landed != 1:
             v.pump(0.5)
     finally:
-        if args.mission == "M11":
-            move_model("single_block", 25, 0, 10)
+        if args.mission in ("M11", "M14", "M15"):
+            move_model("single_block", *BLOCK_HOME)
+        if args.mission in ("M16", "M17"):
+            set_wind(0)
         for name, (value, kind) in saved.items():
             v.set_param(name, value, kind)
         print(f"[{args.mission}] parameters restored", flush=True)

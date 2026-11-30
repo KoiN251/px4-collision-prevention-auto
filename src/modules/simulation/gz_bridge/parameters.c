@@ -52,17 +52,33 @@ PARAM_DEFINE_INT32(SIM_GZ_EN, 0);
 PARAM_DEFINE_INT32(SIM_GZ_EN_LIDAR, 1);
 
 /**
- * Drop Gazebo 2D lidar obstacle distance publication
+ * Gazebo 2D lidar fault injection
  *
- * Used for SITL fault injection. When enabled, Gazebo bridge stops publishing
- * obstacle_distance from the 2D lidar while the rest of the bridge keeps running.
+ * Used for SITL tests of collision prevention.
+ * 1: the bridge stops publishing obstacle_distance from the 2D lidar (sensor loss).
+ * 2: the sectors within +/-30 deg of the vehicle front are published as unknown (no return).
  *
- * @boolean
  * @group Simulation
  * @value 0 Disabled
- * @value 1 Enabled
+ * @value 1 Drop all data
+ * @value 2 Front sectors unknown
  */
 PARAM_DEFINE_INT32(SIM_GZ_LIDAR_F, 0);
+
+/**
+ * Gazebo 2D lidar minimum range override
+ *
+ * Used for SITL tests of collision prevention. Returns closer than this are published as 0
+ * (obstacle inside the sensor minimum range), like a real lidar with a larger minimum range.
+ * 0 uses the minimum range of the simulated sensor.
+ *
+ * @unit m
+ * @min 0
+ * @max 5
+ * @decimal 2
+ * @group Simulation
+ */
+PARAM_DEFINE_FLOAT(SIM_GZ_LIDAR_MIN, 0.f);
 
 /**
  * Enable optical flow sensor in Gazebo bridge

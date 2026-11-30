@@ -869,31 +869,49 @@ void GZBridge::laserScanCallback(const gz::msgs::LaserScan &msg)
 	int samples_per_sector = math::max(1, static_cast<int>(std::round(SECTOR_SIZE_DEG / angle_step_deg)));
 	int number_of_sectors = math::min(msg.ranges_size() / samples_per_sector, MAX_SECTOR_COUNT);
 
-	std::vector<double> ds_array(number_of_sectors, UINT16_MAX);
+	// SIM_GZ_LIDAR_MIN: emulate a sensor with a larger minimum range than the simulated one
+	const double range_min = math::max(static_cast<double>(msg.range_min()),
+					   static_cast<double>(_param_sim_gz_lidar_min.get()));
+	const double range_max = msg.range_max();
+
+	// Sector value in metres: 0 = too close, range_max = clear, NAN = unknown (no information)
+	std::vector<double> ds_array(number_of_sectors, NAN);
 
 	// Downsample using the closest return so a thin obstacle cannot be hidden by averaging.
+	// Gazebo marks rays below the minimum range with -inf and rays without a return with +inf (REP 117).
 	for (int i = 0; i < number_of_sectors; i++) {
 
 		double minimum_distance = INFINITY;
+		bool too_close = false;
+		bool clear = false;
 
 		for (int j = 0; j < samples_per_sector; j++) {
 
-			double distance = msg.ranges()[i * samples_per_sector + j];
+			const double distance = msg.ranges()[i * samples_per_sector + j];
 
-			// Non-finite values mean no object was returned for this ray.
-			if (!PX4_ISFINITE(distance)) {
-				continue;
+			if (std::isnan(distance)) {
+				continue; // no information for this ray
+
+			} else if (std::isinf(distance)) {
+				too_close |= distance < 0.;
+				clear |= distance > 0.;
+
+			} else if (distance < range_min) {
+				too_close = true;
+
+			} else {
+				minimum_distance = math::min(minimum_distance, distance);
 			}
-
-			minimum_distance = math::min(minimum_distance, distance);
 		}
 
-		// If all samples in a sector are non-finite then the sector is clear within sensor range.
-		if (!PX4_ISFINITE(minimum_distance)) {
-			ds_array[i] = msg.range_max();
+		if (too_close) {
+			ds_array[i] = 0.;
 
-		} else {
+		} else if (PX4_ISFINITE(minimum_distance)) {
 			ds_array[i] = minimum_distance;
+
+		} else if (clear) {
+			ds_array[i] = range_max;
 		}
 	}
 
@@ -908,10 +926,17 @@ void GZBridge::laserScanCallback(const gz::msgs::LaserScan &msg)
 	report.timestamp = hrt_absolute_time();
 	report.frame = obstacle_distance_s::MAV_FRAME_BODY_FRD;
 	report.sensor_type = obstacle_distance_s::MAV_DISTANCE_SENSOR_LASER;
-	report.min_distance = static_cast<uint16_t>(msg.range_min() * 100.);
-	report.max_distance = static_cast<uint16_t>(msg.range_max() * 100.);
+	report.min_distance = static_cast<uint16_t>(range_min * 100.);
+	report.max_distance = static_cast<uint16_t>(range_max * 100.);
 	report.angle_offset = static_cast<float>(angle_min_deg);
 	report.increment = static_cast<float>(SECTOR_SIZE_DEG);
+
+	const int lidar_fault = _param_sim_gz_lidar_fault.get();
+
+	// Fault injection 1 stops publication while leaving the rest of the bridge alive.
+	if (lidar_fault == 1) {
+		return;
+	}
 
 	// Map the simulator samples into obstacle_distance sectors.
 	int index = 0;
@@ -919,24 +944,31 @@ void GZBridge::laserScanCallback(const gz::msgs::LaserScan &msg)
 	// Iterate in reverse because Gazebo reports FLU while PX4 consumes FRD.
 	for (std::vector<double>::reverse_iterator i = ds_array.rbegin(); i != ds_array.rend(); ++i) {
 
-		uint16_t distance_cm = (*i) * 100.;
-
-		if (distance_cm >= report.max_distance) {
-			report.distances[index] = report.max_distance + 1;
-
-		} else if (distance_cm < report.min_distance) {
-			report.distances[index] = 0;
+		if (std::isnan(*i)) {
+			report.distances[index] = UINT16_MAX;
 
 		} else {
-			report.distances[index] = distance_cm;
+			const uint16_t distance_cm = (*i) * 100.;
+
+			if (distance_cm >= report.max_distance) {
+				report.distances[index] = report.max_distance + 1;
+
+			} else if (distance_cm < report.min_distance) {
+				report.distances[index] = 0;
+
+			} else {
+				report.distances[index] = distance_cm;
+			}
+		}
+
+		// Fault injection 2: sectors centred within +/-30 deg of the vehicle front report no return
+		const float sector_center_deg = matrix::wrap(report.angle_offset + index * report.increment, -180.f, 180.f);
+
+		if (lidar_fault == 2 && fabsf(sector_center_deg) <= 30.f) {
+			report.distances[index] = UINT16_MAX;
 		}
 
 		index++;
-	}
-
-	// Fault injection stops publication while leaving the rest of the bridge alive.
-	if (_param_sim_gz_lidar_fault.get()) {
-		return;
 	}
 
 	_obstacle_distance_pub.publish(report);

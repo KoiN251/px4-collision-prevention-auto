@@ -4,6 +4,7 @@
 #   Tools/simulation/cp_stop/scenarios/run_scenarios.sh                 # default set below
 #   Tools/simulation/cp_stop/scenarios/run_scenarios.sh M1:5:2 M3:5:5   # MISSION:ALT:SPEED
 #   Tools/simulation/cp_stop/scenarios/run_scenarios.sh MP:5:4 MR:5:4:6  # Manual push / release at 6 m
+#   Tools/simulation/cp_stop/scenarios/run_scenarios.sh MSR:5:4:5        # Manual sudden obstacle 5 m ahead + release
 #
 # Needs: make px4_sitl_default built, Tools/simulation/cp_stop/install.sh run once, pymavlink, pyulog.
 # Extra run_scenario.py options: SCENARIO_ARGS="--cp-brake-angle 15" run_scenarios.sh ...
@@ -49,10 +50,13 @@ for spec in "${SPECS[@]}"; do
 	done
 	sleep 8
 
-	if [[ "${MISSION}" == MP || "${MISSION}" == MR ]]; then
+	if [[ "${MISSION}" =~ ^M[A-Z]+$ ]]; then
 		# Manual: MP:ALT:SPEED (push until stopped) / MR:ALT:SPEED:RELEASE_DIST (release the stick)
+		#         MS / MSR:ALT:SPEED:APPEAR_DIST (sudden obstacle) / ML / MU / MC (see run_manual.py)
 		[ -n "${REL:-}" ] && NAME="${NAME}_r${REL}"
-		python3 "${HERE}/scenarios/run_manual.py" "${MISSION}" --alt "${ALT}" --speed "${SPEED}" ${REL:+--release-dist "${REL}"} ${MANUAL_ARGS:-} | tee "${WORK}/${NAME}_mission.log"
+		DIST_ARG="--release-dist"
+		[[ "${MISSION}" == MS || "${MISSION}" == MSR ]] && DIST_ARG="--appear-dist"
+		python3 "${HERE}/scenarios/run_manual.py" "${MISSION}" --alt "${ALT}" --speed "${SPEED}" ${REL:+${DIST_ARG} "${REL}"} ${MANUAL_ARGS:-} | tee "${WORK}/${NAME}_mission.log"
 	else
 		python3 "${HERE}/scenarios/run_scenario.py" "${MISSION}" --alt "${ALT}" --speed "${SPEED}" ${SCENARIO_ARGS:-} | tee "${WORK}/${NAME}_mission.log"
 	fi
