@@ -1695,3 +1695,45 @@ TEST_F(CollisionPreventionTest, cpRangeParameterIsApplied)
 	param_set(range_param, &range);
 	cp.paramsChanged();
 }
+
+static Vector2f manualSetpointWithFrontBin(uint16_t front_bin_cm)
+{
+	// GIVEN: CP_DIST 2 m, every bin clear except the front one (north, vehicle yaw 0)
+	TestCollisionPrevention cp;
+	param_t param = param_handle(px4::params::CP_DIST);
+	float value = 2.f;
+	param_set(param, &value);
+	cp.paramsChanged();
+
+	const hrt_abstime now = hrt_absolute_time();
+
+	for (int i = 0; i < (int)bin_count; i++) {
+		cp.test_setObstacleBin(i, 2001, 2000, now);
+	}
+
+	cp.test_setObstacleBin(0, front_bin_cm, 2000, now);
+
+	// WHEN: the stick asks to go east while the vehicle still moves north at 2 m/s
+	Vector2f setpoint_accel(0.f, 1.f);
+	cp.modifySetpoint(setpoint_accel, Vector2f(2.f, 0.f));
+	return setpoint_accel;
+}
+
+TEST_F(CollisionPreventionTest, manualBrakesOnReturnInsideSensorMinimum)
+{
+	// THEN (M1): a return at 0 (inside the 1 m sensor minimum range) brakes the northward velocity
+	const Vector2f too_close = manualSetpointWithFrontBin(0);
+	EXPECT_LT(too_close(0), -1.f);
+
+	// AND: so does a return exactly at the sensor minimum range
+	const Vector2f at_minimum = manualSetpointWithFrontBin(100);
+	EXPECT_LT(at_minimum(0), -1.f);
+}
+
+TEST_F(CollisionPreventionTest, manualIgnoresUnknownBinForBraking)
+{
+	// THEN: a bin without a return (unknown, e.g. inside the sensor dead zone) is not braked on
+	const Vector2f unknown = manualSetpointWithFrontBin(UINT16_MAX);
+	EXPECT_NEAR(unknown(0), 0.f, 1e-3f);
+	EXPECT_NEAR(unknown(1), 1.f, 1e-3f);
+}

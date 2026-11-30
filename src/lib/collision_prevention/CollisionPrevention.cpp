@@ -463,9 +463,12 @@ void CollisionPrevention::_getVelocityCompensationAcceleration(const float vehic
 		const Vector2f bin_direction = { cosf(bin_angle), sinf(bin_angle) };
 		float bin_distance = _obstacle_map_body_frame.distances[i];
 
-		// only consider bins which are between min and max values
-		if (bin_distance > _obstacle_map_body_frame.min_distance && bin_distance < UINT16_MAX) {
-			const float distance = bin_distance * 0.01f;
+		// M1: a return at or below the sensor minimum range (encoded as 0) is an obstacle already inside the
+		// minimum range, so it is braked on like an obstacle at 0 m. Bins without a return (unknown) are skipped.
+		if (bin_distance < UINT16_MAX) {
+			const bool too_close = _obstacle_map_body_frame.min_distance != UINT16_MAX
+					       && bin_distance <= _obstacle_map_body_frame.min_distance;
+			const float distance = too_close ? 0.f : bin_distance * 0.01f;
 
 			// Assume current velocity is sufficiently close to the setpoint velocity, this breaks down if flying high
 			// acceleration maneuvers
